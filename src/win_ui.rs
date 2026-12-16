@@ -1,18 +1,21 @@
 //! Native Windows Desktop Control Center (Win32 GUI — Zero Web Browser / Zero Local HTTP Server).
-//! Every option explains what it is, how it relates to Antigravity & networking, and what exact
-//! changes occur on Windows when executed.
+//! Uses lock-free / non-reentrant state handles (no RefCell across Win32 calls),
+//! DPI-scaled Tahoma/Consolas ClearType typography, modern flat owner-drawn controls,
+//! true Persian RTL / English LTR switching, and full explanations for every option.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::ptr::{null, null_mut};
+use std::sync::OnceLock;
 
 type HWND = *mut c_void;
 type HINSTANCE = *mut c_void;
 type HMENU = *mut c_void;
 type HFONT = *mut c_void;
 type HBRUSH = *mut c_void;
+type HPEN = *mut c_void;
 type HICON = *mut c_void;
 type HCURSOR = *mut c_void;
 type HDC = *mut c_void;
@@ -32,22 +35,27 @@ const WS_OVERLAPPEDWINDOW: u32 =
     WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
 const WS_VISIBLE: u32 = 0x1000_0000;
 const WS_CHILD: u32 = 0x4000_0000;
-const WS_BORDER: u32 = 0x0080_0000;
+const WS_CLIPCHILDREN: u32 = 0x0200_0000;
 const WS_VSCROLL: u32 = 0x0020_0000;
 const WS_HSCROLL: u32 = 0x0010_0000;
 const WS_TABSTOP: u32 = 0x0001_0000;
 
 const WS_EX_APPWINDOW: u32 = 0x0004_0000;
-const WS_EX_CLIENTEDGE: u32 = 0x0000_0200;
+const WS_EX_RIGHT: u32 = 0x0000_1000;
+const WS_EX_RTLREADING: u32 = 0x0000_2000;
 
-const BS_PUSHBUTTON: u32 = 0x0000_0000;
-const BS_DEFPUSHBUTTON: u32 = 0x0000_0001;
+const BS_OWNERDRAW: u32 = 0x0000_000B;
 const SS_LEFT: u32 = 0x0000_0000;
+const SS_RIGHT: u32 = 0x0000_0002;
+const SS_NOTIFY: u32 = 0x0100;
 
 const LBS_NOTIFY: u32 = 0x0001;
+const LBS_OWNERDRAWFIXED: u32 = 0x0010;
+const LBS_HASSTRINGS: u32 = 0x0040;
 const LBS_NOINTEGRALHEIGHT: u32 = 0x0100;
 
 const ES_LEFT: u32 = 0x0000;
+const ES_RIGHT: u32 = 0x0002;
 const ES_MULTILINE: u32 = 0x0004;
 const ES_AUTOVSCROLL: u32 = 0x0040;
 const ES_AUTOHSCROLL: u32 = 0x0080;
@@ -62,7 +70,11 @@ const SW_SHOWNORMAL: i32 = 1;
 const WM_CREATE: u32 = 0x0001;
 const WM_DESTROY: u32 = 0x0002;
 const WM_SIZE: u32 = 0x0005;
+const WM_PAINT: u32 = 0x000F;
+const WM_ERASEBKGND: u32 = 0x0014;
 const WM_GETMINMAXINFO: u32 = 0x0024;
+const WM_DRAWITEM: u32 = 0x002B;
+const WM_MEASUREITEM: u32 = 0x002C;
 const WM_SETFONT: u32 = 0x0030;
 const WM_COMMAND: u32 = 0x0111;
 const WM_CTLCOLOREDIT: u32 = 0x0133;
@@ -74,6 +86,7 @@ const LB_ADDSTRING: u32 = 0x0180;
 const LB_RESETCONTENT: u32 = 0x0184;
 const LB_SETCURSEL: u32 = 0x0186;
 const LB_GETCURSEL: u32 = 0x0188;
+const LB_SETITEMHEIGHT: u32 = 0x01A0;
 const LBN_SELCHANGE: u16 = 1;
 const LBN_DBLCLK: u16 = 2;
 
@@ -91,13 +104,28 @@ const ICC_STANDARD_CLASSES: u32 = 0x0000_4000;
 const ICC_WIN95_CLASSES: u32 = 0x0000_00FF;
 
 const FW_NORMAL: i32 = 400;
-const FW_SEMIBOLD: i32 = 600;
 const FW_BOLD: i32 = 700;
 const DEFAULT_CHARSET: u32 = 1;
 const OUT_DEFAULT_PRECIS: u32 = 0;
 const CLIP_DEFAULT_PRECIS: u32 = 0;
 const CLEARTYPE_QUALITY: u32 = 5;
 const DEFAULT_PITCH: u32 = 0;
+
+const LOGPIXELSY: i32 = 90;
+const PS_SOLID: i32 = 0;
+const TRANSPARENT: i32 = 1;
+
+const DT_LEFT: u32 = 0x0000;
+const DT_CENTER: u32 = 0x0001;
+const DT_RIGHT: u32 = 0x0002;
+const DT_VCENTER: u32 = 0x0004;
+const DT_WORDBREAK: u32 = 0x0010;
+const DT_SINGLELINE: u32 = 0x0020;
+const DT_END_ELLIPSIS: u32 = 0x0000_8000;
+const DT_RTLREADING: u32 = 0x0002_0000;
+
+const ODS_SELECTED: u32 = 0x0001;
+const ODS_DISABLED: u32 = 0x0004;
 
 const IDC_ARROW: *const u16 = 32512 as *const u16;
 const IDI_APPLICATION: *const u16 = 32512 as *const u16;
@@ -121,12 +149,14 @@ const ID_BTN_CLEAR: usize = 116;
 const ID_OUT_EDIT: usize = 117;
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct Point {
     x: i32,
     y: i32,
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct Rect {
     left: i32,
     top: i32,
@@ -175,6 +205,39 @@ struct InitCommonControlsEx {
     dw_icc: u32,
 }
 
+#[repr(C)]
+struct PaintStruct {
+    hdc: HDC,
+    f_erase: i32,
+    rc_paint: Rect,
+    f_restore: i32,
+    f_inc_update: i32,
+    rgb_reserved: [u8; 32],
+}
+
+#[repr(C)]
+struct MeasureItemStruct {
+    ctl_type: u32,
+    ctl_id: u32,
+    item_id: u32,
+    item_width: u32,
+    item_height: u32,
+    item_data: usize,
+}
+
+#[repr(C)]
+struct DrawItemStruct {
+    ctl_type: u32,
+    ctl_id: u32,
+    item_id: u32,
+    item_action: u32,
+    item_state: u32,
+    hwnd_item: HWND,
+    h_dc: HDC,
+    rc_item: Rect,
+    item_data: usize,
+}
+
 #[link(name = "kernel32")]
 extern "system" {
     fn GetModuleHandleW(lp_module_name: *const u16) -> HINSTANCE;
@@ -192,6 +255,7 @@ extern "system" {
 
 #[link(name = "gdi32")]
 extern "system" {
+    fn GetDeviceCaps(hdc: HDC, index: i32) -> i32;
     fn CreateFontW(
         c_height: i32,
         c_width: i32,
@@ -209,14 +273,20 @@ extern "system" {
         psz_face_name: *const u16,
     ) -> HFONT;
     fn CreateSolidBrush(color: u32) -> HBRUSH;
+    fn CreatePen(i_style: i32, c_width: i32, color: u32) -> HPEN;
+    fn SelectObject(hdc: HDC, h: *mut c_void) -> *mut c_void;
+    fn RoundRect(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32, width: i32, height: i32) -> i32;
     fn DeleteObject(ho: *mut c_void) -> i32;
     fn SetTextColor(hdc: HDC, color: u32) -> u32;
     fn SetBkColor(hdc: HDC, color: u32) -> u32;
+    fn SetBkMode(hdc: HDC, mode: i32) -> i32;
 }
 
 #[link(name = "user32")]
 extern "system" {
     fn SetProcessDPIAware() -> i32;
+    fn GetDC(h_wnd: HWND) -> HDC;
+    fn ReleaseDC(h_wnd: HWND, h_dc: HDC) -> i32;
     fn RegisterClassExW(lpwcx: *const WndClassExW) -> u16;
     fn CreateWindowExW(
         dw_ex_style: u32,
@@ -251,6 +321,11 @@ extern "system" {
         n_height: i32,
         b_repaint: i32,
     ) -> i32;
+    fn InvalidateRect(h_wnd: HWND, lp_rect: *const Rect, b_erase: i32) -> i32;
+    fn BeginPaint(h_wnd: HWND, lp_paint: *mut PaintStruct) -> HDC;
+    fn EndPaint(h_wnd: HWND, lp_paint: *const PaintStruct) -> i32;
+    fn FillRect(h_dc: HDC, lprc: *const Rect, hbr: HBRUSH) -> i32;
+    fn DrawTextW(hdc: HDC, lpch_text: *const u16, cch_text: i32, lprc: *mut Rect, format: u32) -> i32;
     fn SetWindowTextW(h_wnd: HWND, lp_string: *const u16) -> i32;
     fn EnableWindow(h_wnd: HWND, b_enable: i32) -> i32;
     fn LoadIconW(h_instance: HINSTANCE, lp_icon_name: *const u16) -> HICON;
@@ -264,6 +339,28 @@ extern "system" {
 const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
 }
+
+// Unified modern Windows 11 Slate + Emerald color palette
+const CLR_CANVAS: u32 = rgb(238, 242, 247);
+const CLR_CARD: u32 = rgb(255, 255, 255);
+const CLR_CARD_BORDER: u32 = rgb(208, 215, 226);
+const CLR_OUT_BG: u32 = rgb(248, 250, 252);
+const CLR_INK: u32 = rgb(15, 23, 42);
+const CLR_MUTED: u32 = rgb(71, 85, 105);
+const CLR_EMERALD: u32 = rgb(5, 150, 105);
+const CLR_EMERALD_DARK: u32 = rgb(4, 120, 87);
+const CLR_EMERALD_SOFT: u32 = rgb(236, 253, 245);
+const CLR_EMERALD_INK: u32 = rgb(6, 95, 70);
+const CLR_TEAL: u32 = rgb(13, 148, 136);
+const CLR_TEAL_DARK: u32 = rgb(15, 118, 110);
+const CLR_DANGER_BG: u32 = rgb(254, 242, 242);
+const CLR_DANGER_BORDER: u32 = rgb(252, 165, 165);
+const CLR_DANGER_INK: u32 = rgb(185, 28, 28);
+const CLR_BTN_SEC_BG: u32 = rgb(255, 255, 255);
+const CLR_BTN_SEC_PRESSED: u32 = rgb(241, 245, 249);
+const CLR_DISABLED_BG: u32 = rgb(203, 213, 225);
+const CLR_DISABLED_INK: u32 = rgb(100, 116, 139);
+const CLR_DIVIDER: u32 = rgb(241, 245, 249);
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -324,288 +421,279 @@ const OPTIONS: &[OptionSpec] = &[
     OptionSpec {
         cmd: "status",
         is_info_only: false,
-        list_fa: "۱. بررسی وضعیت فعلی سیستم (Status)",
-        list_en: "1. Check Current System Status",
-        title_fa: "وضعیت فعلی سیستم، سرویس SmartDNS و فایل‌های Antigravity",
-        title_en: "Current System Status, SmartDNS Service & Antigravity Files",
+        list_fa: "۱. بررسی وضعیت سیستم",
+        list_en: "1. Check System Status",
+        title_fa: "وضعیت فعلی سیستم، سرویس اسمارت‌دی‌ان‌اس و فایل‌های برنامه",
+        title_en: "Current System Status, SmartDNS Service & App Files",
         guide_fa: "۱) این گزینه چیست؟\n\
-یک بررسی فقط-خواندنی (Read-Only) که وضعیت فعلی تمام اجزای برنامه را در لحظه نمایش می‌دهد.\n\n\
-۲) چه ربطی به Antigravity و اتصال شما دارد؟\n\
-برای کارکرد صحیح Antigravity و سرویس‌های هوش مصنوعی گوگل، هم فایل‌های برنامه و هم مسیریابی DNS باید هماهنگ باشند. این بخش دقیقاً نشان می‌دهد کدام قسمت آماده است و کدام قسمت مشکل دارد.\n\n\
+یک بررسی فقط خواندنی است که وضعیت فعلی تمام بخش‌های برنامه را در لحظه نشان می‌دهد.\n\n\
+۲) چه ربطی به برنامه و اتصال شما دارد؟\n\
+برای کارکرد درست هوش مصنوعی گوگل، هم فایل‌های برنامه و هم مسیریابی دی‌ان‌اس باید هماهنگ باشند. این بخش دقیق نشان می‌دهد کدام قسمت آماده است و کدام قسمت نیاز به تنظیم دارد.\n\n\
 ۳) اگر اجرا شود دقیقاً چه اتفاقی می‌افتد؟\n\
 • هیچ فایلی تغییر نمی‌کند و هیچ تنظیمی دستکاری نمی‌شود.\n\
-• وضعیت سرویس پس‌زمینه SmartDNS (پورت 127.0.0.1:53) و قوانین NRPT ویندوز خوانده می‌شود.\n\
-• وضعیت فایل‌های نصب‌شده Antigravity IDE، Language Server و agy CLI بررسی می‌شود.\n\
-• فایل پشتیبان و وضعیت آخرین وضعیت مدل در لاگ‌ها چک می‌شود.\n\n\
+• وضعیت سرویس پس‌زمینه روی پورت محلی و قوانین مسیریابی ویندوز خوانده می‌شود.\n\
+• وضعیت فایل‌های نصب‌شده برنامه اصلی، سرور زبان و ابزار خط فرمان بررسی می‌شود.\n\n\
 ۴) چه زمانی استفاده کنید؟\n\
-قبل و بعد از فعال‌سازی یا بازگشت ایمن، یا هر زمان که مطمئن نیستید اتصال فعال است یا نه.",
+پیش و پس از فعال‌سازی یا بازگشت ایمن، یا هر زمان که بخواهید مطمئن شوید سرویس فعال است.",
         guide_en: "1) What Is This?\n\
-A strictly read-only inspection that reports the live status of all components on your PC.\n\n\
+A strictly read-only inspection showing the live state of every component on your PC.\n\n\
 2) How Does It Relate to Antigravity & Your Connection?\n\
-Both Antigravity's application endpoints and Windows SmartDNS routing must work together. This view shows exactly what is active, patched, or failing.\n\n\
+Both Antigravity's application endpoints and Windows SmartDNS routing must work together. This shows exactly what is active, patched, or needs setup.\n\n\
 3) What Happens When Executed?\n\
 • Zero files or system settings are modified.\n\
 • Checks the local SmartDNS relay (127.0.0.1:53) and Windows NRPT rules.\n\
 • Scans Antigravity IDE, Language Server, and agy CLI patch state.\n\n\
 4) When to Use It?\n\
-Before or after enabling/rolling back, or whenever you want to verify if everything is active.",
+Before or after enabling/rolling back, or anytime to verify live status.",
     },
     OptionSpec {
         cmd: "unlock",
         is_info_only: false,
-        list_fa: "۲. فعال‌سازی کامل هوشمند (Unlock All)",
-        list_en: "2. Full Activation (App Patch + SmartDNS)",
-        title_fa: "فعال‌سازی کامل: وصله فایل‌های Antigravity + راه‌اندازی SmartDNS",
-        title_en: "Full Activation: Patch Antigravity + Configure SmartDNS",
+        list_fa: "۲. فعال‌سازی کامل هوشمند",
+        list_en: "2. Full Activation (All-in-One)",
+        title_fa: "فعال‌سازی کامل: تنظیم فایل‌های برنامه + راه‌اندازی مسیریابی هوشمند",
+        title_en: "Full Activation: Patch App Files + Configure SmartDNS",
         guide_fa: "۱) این گزینه چیست؟\n\
-گزینه اصلی و کامل برنامه است که هر دو بخش «وصله فایل‌های نرم‌افزار» و «تنظیم مسیریابی SmartDNS» را با هم انجام می‌دهد.\n\n\
-۲) چه ربطی به Antigravity و اتصال شما دارد؟\n\
-Antigravity و ابزارهای جانبی آن برای اتصال به سرورهای Google AI و Gemini بدون نیاز به VPN سراسری، هم به اصلاح مسیرهای داخلی در فایل‌های برنامه و هم به هدایت DNS دامنه‌های مرتبط از طریق رله محلی نیاز دارند.\n\n\
+گزینه اصلی و کامل برنامه است که هر دو بخش تنظیم فایل‌های نرم‌افزار و راه‌اندازی مسیریابی هوشمند شبکه را با هم انجام می‌دهد.\n\n\
+۲) چه ربطی به برنامه و اتصال شما دارد؟\n\
+برنامه برای اتصال پایدار بدون نیاز به وی‌پی‌ان سراسری، هم به اصلاح مسیرهای داخلی فایل‌هایش و هم به هدایت دامنه‌های هوش مصنوعی از طریق رله محلی نیاز دارد.\n\n\
 ۳) اگر اجرا شود دقیقاً چه اتفاقی می‌افتد؟\n\
-• ابتدا از وجود یا تداخل VPNهای حالت TUN بررسی به عمل می‌آید.\n\
-• از فایل‌های اصلی Antigravity IDE، Language Server و agy CLI نسخه پشتیبان ایمن گرفته می‌شود و سپس وصله اعمال می‌گردد.\n\
-• کش‌های V8 مربوط به IDE پاک‌سازی می‌شود تا تغییرات فوراً دیده شوند.\n\
-• بهترین سرورهای DNS رمزنگاری‌شده (DoH) تست و رتبه‌بندی می‌شوند، رله محلی روی 127.0.0.1:53 اجرا و قوانین NRPT ویندوز فقط برای دامنه‌های مورد نیاز ثبت می‌شوند.\n\n\
+• ابتدا وجود تداخل با وی‌پی‌ان‌های سیستمی بررسی می‌شود.\n\
+• از فایل‌های اصلی برنامه نسخه پشتیبان مطمئن ذخیره شده و سپس وصله اعمال و کش پاک می‌شود.\n\
+• سریع‌ترین سرورهای دی‌ان‌اس امن تست می‌شوند، رله محلی روی کامپیوتر اجرا شده و قوانین مسیریابی ویندوز فقط برای دامنه‌های هدف ثبت می‌گردند.\n\n\
 ۴) پیش‌نیاز و ارتباط با سایر گزینه‌ها:\n\
-• پیش از اجرا، پنجره Antigravity را ببندید تا فایل‌ها قفل نباشند (در غیر این صورت برنامه بدون آسیب توقف ایمن می‌کند).\n\
-• این گزینه ترکیب دو گزینه «فقط وصله فایل‌ها» و «فقط تنظیم SmartDNS» است و با گزینه «بازگشت ایمن (Rollback)» کاملاً قابل برگرداندن است.",
+• پیش از اجرا حتماً پنجره برنامه اصلی را ببندید تا فایل‌ها قفل نباشند.\n\
+• این گزینه با گزینه بازگشت ایمن کاملاً قابل برگرداندن است.",
         guide_en: "1) What Is This?\n\
-The main one-click activation that performs both Application File Patching and SmartDNS Split-Routing together.\n\n\
+The main all-in-one activation performing both Application File Patching and SmartDNS Split-Routing.\n\n\
 2) How Does It Relate to Antigravity & Your Connection?\n\
-To reach Google AI & Gemini endpoints cleanly without a system-wide VPN, both the local Antigravity client endpoints and DNS resolution for AI domains must be coordinated.\n\n\
+To reach Google AI & Gemini endpoints without a system-wide VPN, both local client endpoints and AI domain DNS resolution must be coordinated.\n\n\
 3) What Happens When Executed?\n\
 • Checks for conflicting TUN-mode VPNs.\n\
-• Creates verified backups of Antigravity IDE, Language Server, and agy CLI, then applies the patch and clears IDE V8 caches.\n\
-• Ranks fast DoH resolvers, starts the local SmartDNS relay on 127.0.0.1:53, and registers Windows NRPT rules only for target Google AI domains.\n\n\
-4) Prerequisites & Relation to Other Options:\n\
-• Close Antigravity before running so files are not locked.\n\
-• Combines 'Patch App Files Only' + 'Configure SmartDNS Only'. Fully reversible via 'Rollback'.",
+• Backs up Antigravity IDE, Language Server, and agy CLI before patching and clearing IDE V8 cache.\n\
+• Ranks fast DoH resolvers, starts the local 127.0.0.1:53 relay, and registers Windows NRPT rules only for AI domains.\n\n\
+4) Prerequisites:\n\
+• Close Antigravity first so files are not locked. Fully reversible via Safe Rollback.",
     },
     OptionSpec {
         cmd: "patch-files",
         is_info_only: false,
-        list_fa: "۳. فقط وصله فایل‌های برنامه (Patch Files)",
-        list_en: "3. Patch Application Files Only",
-        title_fa: "وصله کردن فایل‌های Antigravity بدون تغییر در DNS ویندوز",
-        title_en: "Patch Antigravity Binaries/ASAR Only (No DNS Changes)",
+        list_fa: "۳. فقط وصله فایل‌های برنامه",
+        list_en: "3. Patch App Files Only",
+        title_fa: "آماده‌سازی فایل‌های برنامه بدون تغییر در دی‌ان‌اس ویندوز",
+        title_en: "Patch Antigravity Files Only (No DNS Changes)",
         guide_fa: "۱) این گزینه چیست؟\n\
-فقط فایل‌های اجرایی و اسکریپت‌های خود نرم‌افزار Antigravity را روی هارد دیسک آماده می‌کند و هیچ تغییری در تنظیمات شبکه یا DNS ویندوز نمی‌دهد.\n\n\
-۲) چه ربطی به Antigravity و اتصال شما دارد؟\n\
-هر بار که خود برنامه Antigravity آپدیت می‌شود، فایل‌های جدید جایگزین فایل‌های قبلی می‌شوند و تنظیمات قبلی پاک می‌گردد؛ در حالی که سرویس SmartDNS ممکن است هنوز فعال باشد. این گزینه فقط بخش فایل‌های برنامه را به‌روز می‌کند.\n\n\
+فقط فایل‌های اجرایی و داخلی نرم‌افزار را روی دیسک آماده می‌کند و هیچ تغییری در تنظیمات شبکه ویندوز نمی‌دهد.\n\n\
+۲) چه ربطی به برنامه و اتصال شما دارد؟\n\
+هر بار که برنامه اصلی به‌روزرسانی می‌شود، فایل‌های جدید جایگزین قبلی‌ها می‌شوند در حالی که سرویس شبکه ممکن است هنوز فعال باشد.\n\n\
 ۳) اگر اجرا شود دقیقاً چه اتفاقی می‌افتد؟\n\
-• مسیرهای نصب Antigravity IDE، سرور زبان (Language Server) و ابزار agy CLI شناسایی می‌شوند.\n\
-• برای هر فایل، ابتدا نسخه پشتیبان اصلی ذخیره می‌شود.\n\
-• وصله باینری و ASAR اعمال و کش V8 پاک می‌شود.\n\
-• هیچ قانون NRPT، سرویس ویندوز یا فایل hosts تغییر نمی‌کند.\n\n\
+• مسیرهای نصب برنامه اصلی، سرور زبان و ابزار خط فرمان شناسایی می‌شوند.\n\
+• برای هر فایل ابتدا نسخه پشتیبان گرفته شده و سپس وصله و پاک‌سازی کش انجام می‌شود.\n\
+• هیچ تغییری در قوانین شبکه ویندوز یا سرویس دی‌ان‌اس ایجاد نمی‌شود.\n\n\
 ۴) چه زمانی استفاده کنید؟\n\
-وقتی Antigravity به‌روزرسانی شده و فقط نیاز است فایل‌های نسخه جدید آن دوباره وصله شوند یا وقتی خودتان از DNS دیگری استفاده می‌کنید.",
+بلافاصله بعد از آپدیت شدن برنامه اصلی، یا وقتی از دی‌ان‌اس جداگانه‌ای استفاده می‌کنید.",
         guide_en: "1) What Is This?\n\
-Patches only the installed Antigravity application files on disk without touching Windows DNS or network settings.\n\n\
+Patches only the installed Antigravity application files on disk without changing Windows DNS.\n\n\
 2) How Does It Relate to Antigravity & Your Connection?\n\
-When Antigravity updates to a new version, its updated files overwrite previous patches while your SmartDNS relay may still be running.\n\n\
+When Antigravity updates, new files overwrite prior patches even if your SmartDNS service is still running.\n\n\
 3) What Happens When Executed?\n\
-• Scans Antigravity IDE, Language Server, and agy CLI paths.\n\
-• Saves verified backups and applies binary/ASAR patches + clears V8 cache.\n\
-• Does NOT modify Windows NRPT, hosts, or DNS relay services.\n\n\
+• Detects Antigravity IDE, Language Server, and agy CLI.\n\
+• Creates verified backups, applies patches, and clears V8 cache.\n\
+• Leaves Windows NRPT, hosts, and DNS relay untouched.\n\n\
 4) When to Use It?\n\
-Right after Antigravity updates itself, or if you manage DNS separately. Close Antigravity first.",
+Right after Antigravity updates itself. Close Antigravity before running.",
     },
     OptionSpec {
         cmd: "dns",
         is_info_only: false,
-        list_fa: "۴. فقط تنظیم مسیریابی SmartDNS",
-        list_en: "4. Configure SmartDNS / NRPT Only",
-        title_fa: "تنظیم رله محلی SmartDNS و قوانین NRPT ویندوز (بدون دستکاری فایل‌های برنامه)",
-        title_en: "Configure Local SmartDNS Relay & Windows NRPT Rules Only",
+        list_fa: "۴. فقط تنظیم مسیریابی شبکه",
+        list_en: "4. Configure SmartDNS Only",
+        title_fa: "تنظیم رله محلی و قوانین مسیریابی دامنه‌ای ویندوز بدون تغییر فایل‌ها",
+        title_en: "Configure Local SmartDNS Relay & Windows NRPT Only",
         guide_fa: "۱) این گزینه چیست؟\n\
-بخش شبکه برنامه است که فقط سرویس رله محلی SmartDNS و قوانین مسیریابی دامنه‌ای ویندوز (NRPT) را تنظیم و فعال می‌کند.\n\n\
-۲) چه ربطی به Antigravity و اتصال شما دارد؟\n\
-به جای اینکه کل ترافیک اینترنت سیستم از یک VPN عبور کند، NRPT در ویندوز باعث می‌شود فقط درخواست‌های مربوط به دامنه‌های Antigravity و Gemini به رله محلی روی کامپیوتر شما ارسال شوند و بقیه سایت‌های عادی و ایرانی با سرعت اصلی اینترنت باز شوند.\n\n\
+بخش شبکه برنامه است که فقط سرویس رله محلی و قوانین مسیریابی دامنه‌ای ویندوز را تنظیم و فعال می‌کند.\n\n\
+۲) چه ربطی به برنامه و اتصال شما دارد؟\n\
+باعث می‌شود فقط درخواست‌های مربوط به دامنه‌های هوش مصنوعی گوگل از رله محلی عبور کنند و سرعت سایر سایت‌های عادی و داخلی دست‌نخورده بماند.\n\n\
 ۳) اگر اجرا شود دقیقاً چه اتفاقی می‌افتد؟\n\
-• ارائه‌دهندگان DoH بررسی و بر اساس سرعت و سلامت رتبه‌بندی می‌شوند.\n\
-• سرویس رله محلی روی 127.0.0.1:53 نصب یا راه‌اندازی می‌شود.\n\
-• قوانین Split-DNS (NRPT) در رجیستری ویندوز (یا hosts در صورت نیاز) فقط برای دامنه‌های هدف ثبت می‌شوند.\n\
-• به فایل‌های نصبی Antigravity دست زده نمی‌شود.\n\n\
+• سرورهای دی‌ان‌اس رمزنگاری‌شده تست و رتبه‌بندی می‌شوند.\n\
+• سرویس رله محلی روی سیستم نصب یا راه‌اندازی می‌شود.\n\
+• قوانین مسیریابی فقط برای دامنه‌های هدف در ویندوز ثبت می‌شوند و به فایل‌های برنامه دست زده نمی‌شود.\n\n\
 ۴) چه زمانی استفاده کنید؟\n\
-زمانی که شبکه اینترنت یا DNS شما عوض شده، سرویس متوقف شده یا می‌خواهید فقط مسیریابی شبکه را بازسازی کنید.",
+وقتی اینترنت یا مودم شما تغییر کرده یا سرویس شبکه متوقف شده است.",
         guide_en: "1) What Is This?\n\
-Sets up only the network layer: the local SmartDNS/DoH relay and Windows NRPT split-DNS rules.\n\n\
+Configures only the network layer: local SmartDNS/DoH relay and Windows NRPT split-DNS rules.\n\n\
 2) How Does It Relate to Antigravity & Your Connection?\n\
-Instead of routing all PC traffic through a VPN, Windows NRPT routes only Antigravity/Gemini domains to the local SmartDNS forwarder while leaving normal traffic untouched.\n\n\
+Routes only Google AI & Gemini domains through the local forwarder while leaving all other internet traffic untouched.\n\n\
 3) What Happens When Executed?\n\
-• Probes and ranks DoH resolvers by speed and reachability.\n\
-• Installs/starts the local DNS relay on 127.0.0.1:53.\n\
-• Applies split-DNS NRPT rules in Windows Registry without touching Antigravity app files.\n\n\
+• Probes and ranks DoH resolvers.\n\
+• Starts the local DNS relay on 127.0.0.1:53 and applies Windows NRPT rules.\n\
+• Does NOT modify Antigravity application files.\n\n\
 4) When to Use It?\n\
-When switching networks/ISPs or refreshing SmartDNS routing without re-patching Antigravity.",
+When changing networks/ISPs or repairing DNS routing.",
     },
     OptionSpec {
         cmd: "tune",
         is_info_only: false,
-        list_fa: "۵. بهینه‌سازی شبکه TCP ویندوز (Tune)",
+        list_fa: "۵. بهینه‌سازی شبکه ویندوز",
         list_en: "5. Optimize Windows TCP Stack",
-        title_fa: "بهینه‌سازی پارامترهای TCP ویندوز با ذخیره نسخه پشتیبان",
-        title_en: "Optimize Windows TCP Stack (With Snapshot Backup)",
+        title_fa: "بهینه‌سازی پارامترهای شبکه ویندوز با ذخیره نسخه پشتیبان",
+        title_en: "Optimize Windows TCP Stack (With Backup Snapshot)",
         guide_fa: "۱) این گزینه چیست؟\n\
-تنظیمات سطح سیستم‌عامل پشته شبکه TCP ویندوز (مانند Window Auto-Tuning) را برای پایداری و سرعت بالاتر استریم پاسخ‌های مدل‌های هوش مصنوعی بهینه می‌کند.\n\n\
-۲) چه ربطی به Antigravity و اتصال شما دارد؟\n\
-پاسخ‌های مدل‌های هوش مصنوعی از طریق جریان‌های طولانی HTTP/2 و TLS رد و بدل می‌شوند. اگر بافر و تنظیمات TCP ویندوز محدود باشد، ممکن است اتصال در میان پاسخ قطع شود یا کندی رخ دهد.\n\n\
+تنظیمات سطح سیستم‌عامل شبکه ویندوز را برای پایداری بیشتر جریان‌های طولانی پاسخ‌دهی هوش مصنوعی بهینه می‌کند.\n\n\
+۲) چه ربطی به برنامه و اتصال شما دارد؟\n\
+پاسخ‌های مدل‌های هوش مصنوعی در جریان‌های مداوم ارسال می‌شوند و تنظیمات محدود شبکه در ویندوز می‌تواند باعث قطعی وسط پاسخ یا کندی شود.\n\n\
 ۳) اگر اجرا شود دقیقاً چه اتفاقی می‌افتد؟\n\
-• ابتدا مقادیر فعلی TCP ویندوز در یک فایل اسنپ‌شات (پشتیبان JSON) ذخیره می‌شود.\n\
-• تنظیمات بهینه TCP روی ویندوز اعمال و بلافاصله صحت ثبت آن‌ها بررسی می‌شود.\n\
-• در صورت اجرای «بازگشت ایمن (Rollback)» مقادیر قبلی از روی اسنپ‌شات برگردانده می‌شوند.\n\n\
+• ابتدا تمام مقادیر فعلی شبکه ویندوز در یک فایل پشتیبان ذخیره می‌شوند.\n\
+• تنظیمات بهینه اعمال و بلافاصله صحت ثبت آن‌ها تایید می‌شود.\n\
+• در صورت اجرای بازگشت ایمن، همه مقادیر به حالت قبل برمی‌گردند.\n\n\
 ۴) چه زمانی استفاده کنید؟\n\
-اگر هنگام دریافت پاسخ از چت یا استریم طولانی با قطعی وسط پاسخ یا افت سرعت مواجه می‌شوید.",
+اگر با وجود فعال بودن اتصال، پاسخ‌ها در میانه کار قطع می‌شوند یا سرعت پایین است.",
         guide_en: "1) What Is This?\n\
-Tunes Windows OS TCP stack parameters (such as Window Auto-Tuning) for smoother streaming connections.\n\n\
+Tunes Windows OS TCP stack parameters for smoother long-lived streaming connections.\n\n\
 2) How Does It Relate to Antigravity & Your Connection?\n\
-AI responses stream over persistent HTTP/2 & TLS connections; suboptimal TCP window settings can cause stalls or mid-stream drops.\n\n\
+AI streaming responses use persistent HTTP/2 & TLS sockets; conservative TCP window settings can cause mid-stream stalls.\n\n\
 3) What Happens When Executed?\n\
-• Saves a full snapshot of your current Windows TCP parameters before making changes.\n\
-• Applies optimized TCP values and verifies them.\n\
-• Automatically reversible via 'Rollback'.\n\n\
+• Saves a snapshot of current Windows TCP settings first.\n\
+• Applies optimized values and verifies them.\n\
+• Automatically restored when running Safe Rollback.\n\n\
 4) When to Use It?\n\
-If responses stall mid-stream or feel sluggish despite a working DNS connection.",
+If responses stall mid-stream despite a working DNS connection.",
     },
     OptionSpec {
         cmd: "diagnostics",
         is_info_only: false,
-        list_fa: "۶. تست اتصال DNS و TLS (Diagnostics)",
-        list_en: "6. Run Connection Diagnostics (DNS & TLS)",
-        title_fa: "آزمایش زنده DNS، گواهی TLS و دسترسی به سرورهای Google AI و Gemini",
-        title_en: "Live Diagnostics: DNS, TLS Certificates & Google AI Endpoints",
+        list_fa: "۶. تست اتصال و عیب‌یابی",
+        list_en: "6. Run Connection Diagnostics",
+        title_fa: "آزمایش زنده دی‌ان‌اس، گواهی امنیتی و دسترسی به سرورهای گوگل",
+        title_en: "Live Diagnostics: DNS, TLS & Google AI Endpoints",
         guide_fa: "۱) این گزینه چیست؟\n\
-یک آزمایش کامل اتصال شبکه که دسترسی واقعی سیستم به سرورهای گوگل و جمنای و سلامت رله محلی را تست می‌کند.\n\n\
-۲) چه ربطی به Antigravity و اتصال شما دارد؟\n\
-نشان می‌دهد آیا مشکل از اینترنت و DNS است یا رله روی پورت 53 توسط برنامه دیگری اشغال شده، یا گواهی TLS با مشکل روبه‌رو شده است.\n\n\
+یک آزمایش کامل اتصال شبکه که دسترسی واقعی سیستم به سرورهای گوگل و سلامت رله محلی را بررسی می‌کند.\n\n\
+۲) چه ربطی به برنامه و اتصال شما دارد؟\n\
+مشخص می‌کند مشکل از اینترنت است، پورت ۵۳ توسط برنامه دیگری اشغال شده، یا گواهی امنیتی دچار خطا شده است.\n\n\
 ۳) اگر اجرا شود دقیقاً چه اتفاقی می‌افتد؟\n\
-• هیچ تغییری روی سیستم اعمال نمی‌شود (فقط بررسی و تست).\n\
-• دسترسی به دامنه‌های gemini.google.com و aistudio.google.com و وضعیت پورت 53 بررسی می‌شود.\n\
-• تداخل احتمالی پردازش‌های دیگر روی پورت 53 یا ورودی‌های قدیمی hosts و وضعیت آخرین اجرای مدل گزارش می‌شود.\n\n\
+• هیچ تغییری روی سیستم اعمال نمی‌شود و کاملاً فقط خواندنی است.\n\
+• دسترسی به سرورهای جمنای، وضعیت پورت ۵۳، تداخل احتمالی برنامه‌های دیگر و وضعیت آخرین اجرای مدل تست می‌شود.\n\n\
 ۴) چه زمانی استفاده کنید؟\n\
-وقتی برنامه خطای اتصال می‌دهد و می‌خواهید دقیق بفهمید کدام لایه (DNS، پورت 53، TLS یا حساب گوگل) مشکل دارد.",
+هر زمان که خطای اتصال می‌بینید و می‌خواهید دقیقاً ریشه مشکل را پیدا کنید.",
         guide_en: "1) What Is This?\n\
-A live non-destructive network probe testing DNS, TLS certificates, port 53, and endpoint reachability.\n\n\
+A live read-only network probe testing DNS, TLS certificates, port 53, and endpoint reachability.\n\n\
 2) How Does It Relate to Antigravity & Your Connection?\n\
-Pinpoints whether failures come from port 53 conflicts, TLS interception, stale hosts entries, or upstream reachability.\n\n\
+Pinpoints whether failures come from port 53 conflicts, TLS errors, stale hosts entries, or upstream blocks.\n\n\
 3) What Happens When Executed?\n\
-• Read-only test (makes zero system modifications).\n\
-• Probes gemini.google.com, aistudio.google.com, local relay health, NRPT, hosts, and port 53 owners.\n\n\
+• Zero system changes.\n\
+• Probes gemini.google.com, aistudio.google.com, local relay health, NRPT, hosts, and port 53.\n\n\
 4) When to Use It?\n\
-Whenever Antigravity fails to connect and you want to see which network layer is failing.",
+Whenever Antigravity fails to connect and you need to identify the failing layer.",
     },
     OptionSpec {
         cmd: "doctor-fix",
         is_info_only: false,
-        list_fa: "۷. عیب‌یاب و تعمیر خودکار (Auto-Doctor)",
-        list_en: "7. Auto-Doctor Check & Safe Self-Repair",
-        title_fa: "تحلیل خودکار خطاها و اجرای تعمیرات ایمن با پشتیبان‌گیری",
-        title_en: "Auto-Doctor: Analyze System & Apply Safe Repairs",
+        list_fa: "۷. عیب‌یاب و تعمیر خودکار",
+        list_en: "7. Auto-Doctor & Safe Repair",
+        title_fa: "تحلیل خودکار خطاها و اجرای تعمیرات ایمن همراه با پشتیبان‌گیری",
+        title_en: "Auto-Doctor: Audit & Apply Safe Automated Fixes",
         guide_fa: "۱) این گزینه چیست؟\n\
-موتور هوشمند عیب‌یابی و تعمیر خودکار برنامه که ایرادهای پیکربندی را پیدا کرده و اصلاحات ایمن را خودکار اعمال می‌کند.\n\n\
-۲) چه ربطی به Antigravity و اتصال شما دارد؟\n\
-گاهی به دلیل قطع ناگهانی برق، آپدیت ناقص یا باقی ماندن تنظیمات قدیمی از ابزارهای دیگر در فایل hosts یا مسیرهای دستی، اتصال دچار اختلال می‌شود. Auto-Doctor این موارد را پیدا و ترمیم می‌کند.\n\n\
+موتور هوشمند عیب‌یابی که ایرادهای پیکربندی یا فایل‌های قدیمی باقی‌مانده را پیدا کرده و با پشتیبان‌گیری اصلاح می‌کند.\n\n\
+۲) چه ربطی به برنامه و اتصال شما دارد؟\n\
+گاهی به دلیل قطع ناگهانی سیستم یا باقی ماندن تنظیمات نسخه‌های قدیمی، تداخل ایجاد می‌شود و این ابزار به‌صورت خودکار آن‌ها را تمیز می‌کند.\n\n\
 ۳) اگر اجرا شود دقیقاً چه اتفاقی می‌افتد؟\n\
-• تمام اجزای سرویس، فایل hosts، مسیرهای ذخیره‌شده و فایل‌های برنامه تحلیل می‌شوند.\n\
-• اصلاحات ایمن (همراه با گرفتن نسخه پشتیبان قبل از تغییر) به صورت خودکار اعمال می‌شوند؛ مثلا پاک‌سازی بلوک‌های خراب یا تکراری.\n\n\
+• وضعیت سرویس‌ها، فایل میزبان‌ها، مسیرهای دستی و فایل‌های برنامه تحلیل می‌شوند.\n\
+• پیش از هر اصلاح، نسخه پشتیبان گرفته شده و خطاهای قابل تعمیر برطرف می‌شوند.\n\n\
 ۴) چه زمانی استفاده کنید؟\n\
-وقتی اتصال قبلاً کار می‌کرده اما ناگهان خراب شده یا در تست اتصال خطایی مشاهده کرده‌اید.",
+وقتی قبلاً برنامه کار می‌کرده اما ناگهان دچار اختلال شده است.",
         guide_en: "1) What Is This?\n\
-An automated diagnostic and safe-repair engine that detects broken states and fixes them with backups.\n\n\
+An automated diagnostic and repair engine that resolves configuration conflicts safely.\n\n\
 2) How Does It Relate to Antigravity & Your Connection?\n\
-Resolves leftover stale hosts blocks, broken manual paths, or half-applied configurations from prior versions or crashes.\n\n\
+Cleans up leftover hosts blocks, invalid manual paths, or broken half-applied configs.\n\n\
 3) What Happens When Executed?\n\
-• Audits service health, hosts blocks, installation targets, and saved paths.\n\
-• Applies safe automated fixes (--fix) while backing up affected files first.\n\n\
+• Audits service state, hosts entries, install targets, and saved paths.\n\
+• Backs up affected files and runs safe automated repairs (--fix).\n\n\
 4) When to Use It?\n\
-When things previously worked and stopped working, or when Diagnostics flags configuration conflicts.",
+When connections stop working unexpectedly or Diagnostics flags conflicts.",
     },
     OptionSpec {
         cmd: "report",
         is_info_only: false,
-        list_fa: "۸. ذخیره گزارش عیب‌یابی (Export JSON)",
-        list_en: "8. Export Diagnostic Report (JSON)",
-        title_fa: "ذخیره فایل گزارش عیب‌یابی محلی در قالب JSON (بدون ذخیره توکن یا چت)",
-        title_en: "Save Local Diagnostic JSON Report (Privacy-Safe)",
+        list_fa: "۸. ذخیره گزارش عیب‌یابی",
+        list_en: "8. Export Diagnostics Report",
+        title_fa: "ذخیره فایل گزارش فنی محلی بدون ذخیره اطلاعات شخصی یا توکن",
+        title_en: "Export Privacy-Safe Local JSON Diagnostic Report",
         guide_fa: "۱) این گزینه چیست؟\n\
-گزارش فنی کامل از وضعیت شبکه، سرویس‌ها و فایل‌های برنامه را در یک فایل JSON روی کامپیوتر شما ذخیره می‌کند.\n\n\
-۲) چه ربطی به Antigravity و حریم خصوصی شما دارد؟\n\
-برای بررسی دقیق‌تر مشکلات فنی یا ارسال گزارش باگ بسیار مفید است. هیچ محتوای چت، رمز عبور یا توکن احراز هویت در این فایل ذخیره نمی‌شود.\n\n\
+گزارش فنی کامل از وضعیت شبکه و سرویس‌ها را در یک فایل محلی روی کامپیوتر شما ذخیره می‌کند.\n\n\
+۲) چه ربطی به حریم خصوصی شما دارد؟\n\
+هیچ متن گفتگویی، رمز عبور یا توکن احراز هویتی در این گزارش ذخیره نمی‌شود.\n\n\
 ۳) اگر اجرا شود دقیقاً چه اتفاقی می‌افتد؟\n\
-• هیچ تغییری در شبکه یا فایل‌های Antigravity نمی‌دهد.\n\
-• داده‌های تشخیصی جمع‌آوری شده و مسیر دقیق فایل JSON ذخیره‌شده در خروجی پایین نمایش داده می‌شود.\n\n\
+• تغییری در شبکه یا فایل‌های برنامه نمی‌دهد.\n\
+• فایل گزارش ساخته شده و مسیر دقیق آن در کادر خروجی پایین نمایش داده می‌شود.\n\n\
 ۴) چه زمانی استفاده کنید؟\n\
-زمانی که مشکل حل نشده و می‌خواهید گزارش فنی دقیق را بررسی کنید یا برای پشتیبانی بفرستید.",
+برای بررسی فنی عمیق‌تر یا اشتراک‌گذاری گزارش خطا بدون افشای اطلاعات محرمانه.",
         guide_en: "1) What Is This?\n\
-Saves a structured local JSON snapshot of system diagnostics and network health.\n\n\
-2) How Does It Relate to Antigravity & Privacy?\n\
-Useful for troubleshooting or bug reports. Chat histories, passwords, and auth tokens are NEVER included.\n\n\
+Saves a structured local JSON diagnostic report of network and service health.\n\n\
+2) How Does It Protect Privacy?\n\
+Chat contents, passwords, and auth tokens are NEVER included.\n\n\
 3) What Happens When Executed?\n\
 • Makes zero system changes.\n\
-• Writes a local JSON report file and prints its exact file path in the output box below.\n\n\
+• Writes a local JSON file and prints its exact path below.\n\n\
 4) When to Use It?\n\
-When you need a shareable technical snapshot to diagnose a persistent issue.",
+When you need a shareable technical snapshot to debug an issue.",
     },
     OptionSpec {
         cmd: "rollback",
         is_info_only: false,
-        list_fa: "۹. غیرفعال‌سازی و بازگشت ایمن (Rollback)",
+        list_fa: "۹. غیرفعال‌سازی و بازگشت ایمن",
         list_en: "9. Disable & Safe Rollback",
-        title_fa: "بازگرداندن کامل فایل‌ها، سرویس SmartDNS، قوانین NRPT و TCP به حالت اولیه",
-        title_en: "Full Safe Rollback: Restore Files, NRPT, SmartDNS & TCP",
+        title_fa: "بازگرداندن کامل فایل‌ها، سرویس شبکه و تنظیمات ویندوز به حالت اولیه",
+        title_en: "Full Safe Rollback: Restore Files, DNS & TCP",
         guide_fa: "۱) این گزینه چیست؟\n\
-کل تغییرات اعمال‌شده توسط برنامه را به صورت تمیز و کامل به حالت اولیه قبل از نصب برمی‌گرداند.\n\n\
-۲) چه ربطی به Antigravity و سیستم شما دارد؟\n\
-اگر دیگر نیازی به SmartDNS ندارید، می‌خواهید از VPN معمولی استفاده کنید یا می‌خواهید برنامه را کاملاً از ویندوز پاک کنید، این گزینه سیستم را دقیقاً به وضعیت کارخانه برمی‌گرداند.\n\n\
+تمام تغییرات اعمال‌شده توسط برنامه را به‌طور کامل و تمیز به حالت اولیه قبل از نصب برمی‌گرداند.\n\n\
+۲) چه ربطی به سیستم شما دارد؟\n\
+تضمین می‌کند هیچ سرویس پس‌زمینه، قانون دی‌ان‌اس یا فایل تغییریافته‌ای روی ویندوز باقی نماند.\n\n\
 ۳) اگر اجرا شود دقیقاً چه اتفاقی می‌افتد؟\n\
-• فایل‌های اصلی Antigravity از نسخه پشتیبان دقیق بازگردانی می‌شوند (در صورت باز بودن Antigravity ابتدا بخواهید آن را ببندید).\n\
-• قوانین NRPT و ورودی‌های ایجادشده در فایل hosts حذف می‌شوند.\n\
-• سرویس رله محلی SmartDNS متوقف و حذف می‌گردد.\n\
-• تنظیمات TCP ویندوز از اسنپ‌شات ذخیره‌شده به حالت اول برگردانده می‌شوند.\n\n\
+• فایل‌های اصلی برنامه از نسخه پشتیبان بازگردانی می‌شوند.\n\
+• قوانین مسیریابی و ورودی‌های ایجادشده در فایل میزبان‌ها حذف می‌شوند.\n\
+• سرویس رله محلی متوقف و پاک شده و تنظیمات شبکه ویندوز به حالت اول برمی‌گردند.\n\n\
 ۴) چه زمانی استفاده کنید؟\n\
-هر زمان خواستید برنامه را کامل غیرفعال کنید یا پیش از حذف کامل فایل اجرایی از سیستم.",
+پیش از حذف برنامه یا زمانی که بخواهید به حالت عادی سیستم برگردید. پیش از اجرا برنامه اصلی را ببندید.",
         guide_en: "1) What Is This?\n\
-Cleanly undoes every change made by this utility and restores your PC to its original state.\n\n\
-2) How Does It Relate to Antigravity & Your System?\n\
-Ensures zero leftover DNS rules, services, or patched files if you switch to a VPN or uninstall the app.\n\n\
+Cleanly reverts every change made by this utility and restores your PC to its original state.\n\n\
+2) How Does It Relate to Your System?\n\
+Leaves zero leftover DNS rules, background services, or patched files.\n\n\
 3) What Happens When Executed?\n\
-• Restores original Antigravity files from verified backups (close Antigravity first).\n\
+• Restores original Antigravity files from backups (close Antigravity first).\n\
 • Removes NRPT rules and owned hosts entries.\n\
-• Stops & removes the SmartDNS relay service and restores original Windows TCP settings.\n\n\
+• Stops & removes the SmartDNS service and restores Windows TCP settings.\n\n\
 4) When to Use It?\n\
-Whenever you want to completely disable the tool or revert all changes safely.",
+Anytime you want to completely disable the tool or before uninstalling.",
     },
     OptionSpec {
         cmd: "guide",
         is_info_only: true,
-        list_fa: "۱۰. راهنمای ۳ خطای حساب گوگل (مهم)",
-        list_en: "10. Guide: 3 Google Account Errors (Not Network)",
-        title_fa: "توضیح ۳ خطایی که مربوط به حساب گوگل هستند نه این برنامه",
-        title_en: "3 Google Account Errors (Not Network/SmartDNS Issues)",
+        list_fa: "۱۰. راهنمای ۳ خطای حساب گوگل",
+        list_en: "10. Guide: 3 Google Account Errors",
+        title_fa: "توضیح ۳ خطای حساب کاربری گوگل که ارتباطی به شبکه ندارند",
+        title_en: "3 Google Account Errors (Not Network Issues)",
         guide_fa: "۱) این بخش چیست؟\n\
-راهنمای تشخیص خطاهایی است که حتی پس از اتصال موفق به سرورهای گوگل ممکن است داخل Antigravity ببینید.\n\n\
-۲) چه ربطی به SmartDNS و این برنامه دارد؟\n\
-اگر هر یک از خطاهای زیر را در Antigravity می‌بینید، یعنی اتصال شبکه و SmartDNS با موفقیت کار کرده و پاسخ از سرور گوگل آمده است؛ محدودیت از سمت حساب گوگل شماست نه شبکه:\n\n\
-۳) لیست ۳ خطای رایج حساب گوگل:\n\
-• خطای #3501 / You do not have a valid license / SUBSCRIPTION_REQUIRED:\n\
-  حساب گوگل شما مجوز یا اشتراک فعال برای سرویس مورد نظر ندارد. اشتراک را بررسی کنید یا با حساب گوگل دیگری وارد شوید.\n\n\
-• خطای Verification Required / not eligible for Gemini Code Assist:\n\
-  گوگل برای این حساب تأیید هویت یا محدودیت حساب اعمال کرده است. تأیید حساب را تکمیل کنید یا حساب دیگری جایگزین کنید.\n\n\
-• خطای Quota exceeded / Rate limit exceeded:\n\
-  سهمیه درخواست مدل انتخاب‌شده تمام شده است. تا بازنشانی سهمیه صبر کنید یا مدل دیگری را در Antigravity انتخاب نمایید.\n\n\
-۴) با کلیک روی دکمه اجرا، خلاصه این راهنما در کادر پایین نمایش داده می‌شود (هیچ تغییری روی سیستم نمی‌دهد).",
+راهنمای تشخیص خطاهایی است که حتی پس از اتصال موفق شبکه ممکن است از سمت حساب گوگل ببینید.\n\n\
+۲) چه ربطی به این برنامه دارد؟\n\
+اگر هر یک از این پیام‌ها را ببینید، یعنی اتصال شبکه با موفقیت برقرار شده و محدودیت فقط روی حساب گوگل واردشده است:\n\n\
+۳) سه خطای رایج حساب گوگل:\n\
+• خطای نبود مجوز یا اشتراک معتبر (#3501 / SUBSCRIPTION_REQUIRED):\n\
+  حساب گوگل شما مجوز فعال برای محصول ندارد. اشتراک را بررسی کنید یا با حساب دیگری وارد شوید.\n\n\
+• خطای نیاز به احراز هویت یا عدم صلاحیت (Verification Required):\n\
+  گوگل برای این حساب تأیید هویت خواسته یا آن را محدود کرده است. حساب را تأیید یا تعویض کنید.\n\n\
+• خطای اتمام سهمیه (Quota exceeded / Rate limit):\n\
+  سهمیه درخواست مدل انتخاب‌شده تمام شده است. منتظر بازنشانی بمانید یا مدل دیگری انتخاب کنید.",
         guide_en: "1) What Is This?\n\
-A quick diagnostic reference for account-level errors returned directly by Google.\n\n\
-2) How Does It Relate to SmartDNS & This App?\n\
-If you see any of the errors below, your SmartDNS/patch connection is ALREADY working — the block is on your signed-in Google account:\n\n\
+Reference guide for account-level errors returned directly by Google.\n\n\
+2) How Does It Relate to This App?\n\
+Seeing any of these errors means your network connection is ALREADY working — Google restricted the signed-in account:\n\n\
 3) The 3 Google Account Errors:\n\
 • #3501 / You do not have a valid license / SUBSCRIPTION_REQUIRED:\n\
-  Your Google account lacks an active product license. Check subscription or sign in with another Google account.\n\n\
-• Verification Required / not eligible for Gemini Code Assist:\n\
-  Google requires account verification or restricted that specific account. Complete verification or switch accounts.\n\n\
-• Quota exceeded / Rate limit exceeded:\n\
-  Request quota for the selected model is exhausted. Wait for quota reset or switch models.\n\n\
-4) Clicking the action button prints this reference cleanly below without changing any system files.",
+  Account has no active product license. Check subscription or sign in with another Google account.\n\n\
+• Verification Required / not eligible:\n\
+  Google requires account verification or restricted this account. Verify or switch accounts.\n\n\
+• Quota exceeded / Rate limit:\n\
+  Model quota reached. Wait for reset or pick another model.",
     },
 ];
 
@@ -616,40 +704,62 @@ struct CommandResult {
     output: String,
 }
 
-struct UiState {
-    lang: UiLang,
-    selected_idx: usize,
-    busy: bool,
-    last_output: String,
-    hwnd: HWND,
-    h_header_title: HWND,
-    h_header_sub: HWND,
-    h_btn_refresh: HWND,
-    h_btn_lang: HWND,
-    h_btn_exit: HWND,
-    h_list_label: HWND,
-    h_list_options: HWND,
-    h_guide_title: HWND,
-    h_guide_edit: HWND,
-    h_btn_run_selected: HWND,
-    h_btn_quick_unlock: HWND,
-    h_btn_quick_rollback: HWND,
-    h_out_label: HWND,
-    h_status_badge: HWND,
-    h_btn_copy: HWND,
-    h_btn_clear: HWND,
-    h_out_edit: HWND,
-    font_title: HFONT,
-    font_bold: HFONT,
-    font_ui: HFONT,
-    font_mono: HFONT,
-    brush_bg: HBRUSH,
-    brush_card: HBRUSH,
-    brush_console: HBRUSH,
+#[derive(Clone, Copy)]
+struct UiHandles {
+    dpi: i32,
+    hwnd: usize,
+    h_header_title: usize,
+    h_header_sub: usize,
+    h_btn_refresh: usize,
+    h_btn_lang: usize,
+    h_btn_exit: usize,
+    h_list_label: usize,
+    h_list_options: usize,
+    h_guide_title: usize,
+    h_btn_run_selected: usize,
+    h_btn_quick_unlock: usize,
+    h_btn_quick_rollback: usize,
+    h_out_label: usize,
+    h_status_badge: usize,
+    h_btn_copy: usize,
+    h_btn_clear: usize,
+    h_out_edit: usize,
+    font_title: usize,
+    font_bold: usize,
+    font_ui: usize,
+    font_mono: usize,
+    brush_canvas: usize,
+    brush_card: usize,
+    brush_out: usize,
+    brush_emerald: usize,
+    brush_emerald_dark: usize,
+    brush_emerald_soft: usize,
+    brush_teal: usize,
+    brush_teal_dark: usize,
+    brush_danger_bg: usize,
+    brush_sec_pressed: usize,
+    brush_disabled: usize,
+    pen_border: usize,
+    pen_danger: usize,
+    pen_divider: usize,
 }
 
+static UI_HANDLES: OnceLock<UiHandles> = OnceLock::new();
+
 thread_local! {
-    static UI_STATE: RefCell<Option<UiState>> = const { RefCell::new(None) };
+    static UI_LANG: Cell<UiLang> = const { Cell::new(UiLang::Fa) };
+    static UI_SELECTED: Cell<usize> = const { Cell::new(0) };
+    static UI_BUSY: Cell<bool> = const { Cell::new(false) };
+    static UI_GUIDE_EDIT: Cell<usize> = const { Cell::new(0) };
+    static UI_OUT_CARD_RECT: Cell<Rect> = const { Cell::new(Rect { left: 0, top: 0, right: 0, bottom: 0 }) };
+    static UI_GUIDE_CARD_RECT: Cell<Rect> = const { Cell::new(Rect { left: 0, top: 0, right: 0, bottom: 0 }) };
+    static UI_LIST_CARD_RECT: Cell<Rect> = const { Cell::new(Rect { left: 0, top: 0, right: 0, bottom: 0 }) };
+    static UI_HEADER_RECT: Cell<Rect> = const { Cell::new(Rect { left: 0, top: 0, right: 0, bottom: 0 }) };
+    static UI_LAST_OUTPUT: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+fn s(px: i32, dpi: i32) -> i32 {
+    (px * dpi + 48) / 96
 }
 
 fn set_win_text(hwnd: HWND, text: &str) {
@@ -659,11 +769,12 @@ fn set_win_text(hwnd: HWND, text: &str) {
     }
 }
 
-fn create_font(height: i32, weight: i32, face: &str) -> HFONT {
+fn create_font(px_96: i32, dpi: i32, weight: i32, face: &str) -> HFONT {
+    let scaled = -s(px_96, dpi);
     let w = wide(face);
     unsafe {
         CreateFontW(
-            height,
+            scaled,
             0,
             0,
             0,
@@ -722,7 +833,59 @@ fn copy_text_to_clipboard(hwnd: HWND, text: &str) {
     }
 }
 
-fn layout_controls(state: &UiState) {
+fn create_child(
+    ex_style: u32,
+    class_name: &str,
+    text: &str,
+    style: u32,
+    parent: HWND,
+    id: usize,
+    h_instance: HINSTANCE,
+) -> HWND {
+    let cls = wide(class_name);
+    let txt = wide(text);
+    unsafe {
+        CreateWindowExW(
+            ex_style,
+            cls.as_ptr(),
+            txt.as_ptr(),
+            style,
+            0,
+            0,
+            100,
+            30,
+            parent,
+            id as HMENU,
+            h_instance,
+            null_mut(),
+        )
+    }
+}
+
+fn create_guide_edit(parent: HWND, lang: UiLang, font: HFONT, dpi: i32) -> HWND {
+    let h_instance = unsafe { GetModuleHandleW(null()) };
+    let (ex_style, align) = match lang {
+        UiLang::Fa => (WS_EX_RTLREADING | WS_EX_RIGHT, ES_RIGHT),
+        UiLang::En => (0, ES_LEFT),
+    };
+    let h = create_child(
+        ex_style,
+        "EDIT",
+        "",
+        WS_CHILD | WS_VISIBLE | WS_VSCROLL | align | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
+        parent,
+        ID_GUIDE_EDIT,
+        h_instance,
+    );
+    set_font(h, font);
+    unsafe {
+        SendMessageW(h, EM_LIMITTEXT, 0, 0);
+    }
+    apply_margins(h, s(10, dpi) as usize);
+    h
+}
+
+fn layout_controls(h: &UiHandles) {
     let mut rc = Rect {
         left: 0,
         top: 0,
@@ -730,136 +893,379 @@ fn layout_controls(state: &UiState) {
         bottom: 760,
     };
     unsafe {
-        GetClientRect(state.hwnd, &mut rc);
+        GetClientRect(h.hwnd as HWND, &mut rc);
     }
-    let w = (rc.right - rc.left).max(600);
-    let h = (rc.bottom - rc.top).max(500);
+    let w = (rc.right - rc.left).max(s(760, h.dpi));
+    let height = (rc.bottom - rc.top).max(s(560, h.dpi));
+    let fa = UI_LANG.with(Cell::get) == UiLang::Fa;
+    let d = h.dpi;
 
-    let pad = 16;
-    let header_h = 56;
-    let top_y = pad;
+    let pad = s(16, d);
+    let card_pad = s(12, d);
+    let gap = s(10, d);
+    let header_h = s(68, d);
 
-    // Header row
-    let btn_exit_w = 90;
-    let btn_lang_w = 135;
-    let btn_refresh_w = 155;
-    let gap = 8;
+    let header_rect = Rect {
+        left: pad,
+        top: pad,
+        right: w - pad,
+        bottom: pad + header_h,
+    };
+    UI_HEADER_RECT.with(|c| c.set(header_rect));
 
-    let mut rx = w - pad - btn_exit_w;
-    unsafe {
-        MoveWindow(state.h_btn_exit, rx, top_y + 8, btn_exit_w, 34, 1);
-        rx -= gap + btn_lang_w;
-        MoveWindow(state.h_btn_lang, rx, top_y + 8, btn_lang_w, 34, 1);
-        rx -= gap + btn_refresh_w;
-        MoveWindow(state.h_btn_refresh, rx, top_y + 8, btn_refresh_w, 34, 1);
-
-        let title_w = (rx - pad - 12).max(200);
-        MoveWindow(state.h_header_title, pad, top_y, title_w, 26, 1);
-        MoveWindow(state.h_header_sub, pad, top_y + 28, title_w, 22, 1);
-    }
-
-    let body_y = top_y + header_h + 8;
-    let footer_h = 225;
-    let mid_h = (h - body_y - footer_h - pad * 2).max(220);
-
-    let left_w = ((w - pad * 3) as f32 * 0.34).round() as i32;
-    let left_w = left_w.clamp(290, 400);
-    let right_x = pad * 2 + left_w;
-    let right_w = (w - right_x - pad).max(320);
+    let btn_h = s(34, d);
+    let btn_y = pad + (header_h - btn_h) / 2;
+    let btn_exit_w = s(86, d);
+    let btn_lang_w = s(134, d);
+    let btn_refresh_w = s(156, d);
 
     unsafe {
-        // Left options list
-        MoveWindow(state.h_list_label, pad, body_y, left_w, 22, 1);
+        if fa {
+            // RTL: utility buttons on left, Persian title on right
+            let mut lx = pad + card_pad;
+            MoveWindow(h.h_btn_exit as HWND, lx, btn_y, btn_exit_w, btn_h, 1);
+            lx += btn_exit_w + s(8, d);
+            MoveWindow(h.h_btn_lang as HWND, lx, btn_y, btn_lang_w, btn_h, 1);
+            lx += btn_lang_w + s(8, d);
+            MoveWindow(h.h_btn_refresh as HWND, lx, btn_y, btn_refresh_w, btn_h, 1);
+            lx += btn_refresh_w + s(14, d);
+            let title_w = (w - pad - card_pad - lx).max(s(220, d));
+            MoveWindow(h.h_header_title as HWND, lx, pad + s(10, d), title_w, s(26, d), 1);
+            MoveWindow(h.h_header_sub as HWND, lx, pad + s(38, d), title_w, s(22, d), 1);
+        } else {
+            // LTR: title on left, utility buttons on right
+            let mut rx = w - pad - card_pad - btn_exit_w;
+            MoveWindow(h.h_btn_exit as HWND, rx, btn_y, btn_exit_w, btn_h, 1);
+            rx -= s(8, d) + btn_lang_w;
+            MoveWindow(h.h_btn_lang as HWND, rx, btn_y, btn_lang_w, btn_h, 1);
+            rx -= s(8, d) + btn_refresh_w;
+            MoveWindow(h.h_btn_refresh as HWND, rx, btn_y, btn_refresh_w, btn_h, 1);
+            let title_x = pad + card_pad;
+            let title_w = (rx - s(14, d) - title_x).max(s(220, d));
+            MoveWindow(h.h_header_title as HWND, title_x, pad + s(10, d), title_w, s(26, d), 1);
+            MoveWindow(h.h_header_sub as HWND, title_x, pad + s(38, d), title_w, s(22, d), 1);
+        }
+    }
+
+    let mid_y = pad + header_h + gap;
+    let out_card_h = s(220, d);
+    let mid_h = (height - mid_y - out_card_h - gap - pad).max(s(250, d));
+
+    let list_card_w = (((w - pad * 2 - gap) as f32) * 0.31).round() as i32;
+    let list_card_w = list_card_w.clamp(s(250, d), s(340, d));
+    let guide_card_w = (w - pad * 2 - gap - list_card_w).max(s(360, d));
+
+    let (list_x, guide_x) = if fa {
+        (w - pad - list_card_w, pad)
+    } else {
+        (pad, pad + list_card_w + gap)
+    };
+
+    let list_rect = Rect {
+        left: list_x,
+        top: mid_y,
+        right: list_x + list_card_w,
+        bottom: mid_y + mid_h,
+    };
+    let guide_rect = Rect {
+        left: guide_x,
+        top: mid_y,
+        right: guide_x + guide_card_w,
+        bottom: mid_y + mid_h,
+    };
+    UI_LIST_CARD_RECT.with(|c| c.set(list_rect));
+    UI_GUIDE_CARD_RECT.with(|c| c.set(guide_rect));
+
+    let guide_edit = UI_GUIDE_EDIT.with(Cell::get) as HWND;
+
+    unsafe {
+        // List card internals
         MoveWindow(
-            state.h_list_options,
-            pad,
-            body_y + 26,
-            left_w,
-            mid_h - 26,
+            h.h_list_label as HWND,
+            list_x + card_pad,
+            mid_y + s(10, d),
+            list_card_w - card_pad * 2,
+            s(22, d),
+            1,
+        );
+        MoveWindow(
+            h.h_list_options as HWND,
+            list_x + s(8, d),
+            mid_y + s(36, d),
+            list_card_w - s(16, d),
+            mid_h - s(46, d),
             1,
         );
 
-        // Right guide panel + action buttons
-        MoveWindow(state.h_guide_title, right_x, body_y, right_w, 24, 1);
-        let action_row_h = 38;
-        let guide_h = (mid_h - 28 - action_row_h - 10).max(120);
-        MoveWindow(state.h_guide_edit, right_x, body_y + 28, right_w, guide_h, 1);
+        // Guide card internals
+        MoveWindow(
+            h.h_guide_title as HWND,
+            guide_x + card_pad,
+            mid_y + s(10, d),
+            guide_card_w - card_pad * 2,
+            s(24, d),
+            1,
+        );
+        let action_btn_h = s(38, d);
+        let guide_edit_h = (mid_h - s(40, d) - action_btn_h - s(20, d)).max(s(120, d));
+        if !guide_edit.is_null() {
+            MoveWindow(
+                guide_edit,
+                guide_x + card_pad,
+                mid_y + s(38, d),
+                guide_card_w - card_pad * 2,
+                guide_edit_h,
+                1,
+            );
+        }
 
-        let btn_y = body_y + 28 + guide_h + 10;
-        let quick_w = 150;
-        let run_w = (right_w - quick_w * 2 - gap * 2).max(170);
-        MoveWindow(state.h_btn_run_selected, right_x, btn_y, run_w, 36, 1);
-        MoveWindow(
-            state.h_btn_quick_unlock,
-            right_x + run_w + gap,
-            btn_y,
-            quick_w,
-            36,
-            1,
-        );
-        MoveWindow(
-            state.h_btn_quick_rollback,
-            right_x + run_w + gap * 2 + quick_w,
-            btn_y,
-            quick_w,
-            36,
-            1,
-        );
+        let btn_row_y = mid_y + s(38, d) + guide_edit_h + s(10, d);
+        let quick_w = s(142, d);
+        let run_w = (guide_card_w - card_pad * 2 - quick_w * 2 - s(16, d)).max(s(160, d));
+        if fa {
+            MoveWindow(
+                h.h_btn_quick_rollback as HWND,
+                guide_x + card_pad,
+                btn_row_y,
+                quick_w,
+                action_btn_h,
+                1,
+            );
+            MoveWindow(
+                h.h_btn_quick_unlock as HWND,
+                guide_x + card_pad + quick_w + s(8, d),
+                btn_row_y,
+                quick_w,
+                action_btn_h,
+                1,
+            );
+            MoveWindow(
+                h.h_btn_run_selected as HWND,
+                guide_x + card_pad + quick_w * 2 + s(16, d),
+                btn_row_y,
+                run_w,
+                action_btn_h,
+                1,
+            );
+        } else {
+            MoveWindow(
+                h.h_btn_run_selected as HWND,
+                guide_x + card_pad,
+                btn_row_y,
+                run_w,
+                action_btn_h,
+                1,
+            );
+            MoveWindow(
+                h.h_btn_quick_unlock as HWND,
+                guide_x + card_pad + run_w + s(8, d),
+                btn_row_y,
+                quick_w,
+                action_btn_h,
+                1,
+            );
+            MoveWindow(
+                h.h_btn_quick_rollback as HWND,
+                guide_x + card_pad + run_w + quick_w + s(16, d),
+                btn_row_y,
+                quick_w,
+                action_btn_h,
+                1,
+            );
+        }
+    }
 
-        // Bottom output area
-        let out_y = body_y + mid_h + 12;
-        let copy_w = 115;
-        let clear_w = 95;
-        MoveWindow(state.h_btn_clear, w - pad - clear_w, out_y, clear_w, 28, 1);
+    // Bottom output card
+    let out_y = mid_y + mid_h + gap;
+    let out_rect = Rect {
+        left: pad,
+        top: out_y,
+        right: w - pad,
+        bottom: height - pad,
+    };
+    UI_OUT_CARD_RECT.with(|c| c.set(out_rect));
+
+    let out_w = w - pad * 2;
+    let actual_out_h = (height - pad - out_y).max(s(150, d));
+    let copy_w = s(108, d);
+    let clear_w = s(90, d);
+    let badge_w = s(220, d);
+    let small_btn_h = s(28, d);
+
+    unsafe {
+        if fa {
+            MoveWindow(
+                h.h_btn_clear as HWND,
+                pad + card_pad,
+                out_y + s(8, d),
+                clear_w,
+                small_btn_h,
+                1,
+            );
+            MoveWindow(
+                h.h_btn_copy as HWND,
+                pad + card_pad + clear_w + s(8, d),
+                out_y + s(8, d),
+                copy_w,
+                small_btn_h,
+                1,
+            );
+            let badge_x = pad + card_pad + clear_w + copy_w + s(20, d);
+            MoveWindow(
+                h.h_status_badge as HWND,
+                badge_x,
+                out_y + s(12, d),
+                badge_w,
+                s(20, d),
+                1,
+            );
+            let lbl_x = badge_x + badge_w + s(8, d);
+            let lbl_w = (w - pad - card_pad - lbl_x).max(s(120, d));
+            MoveWindow(h.h_out_label as HWND, lbl_x, out_y + s(12, d), lbl_w, s(20, d), 1);
+        } else {
+            MoveWindow(
+                h.h_btn_clear as HWND,
+                w - pad - card_pad - clear_w,
+                out_y + s(8, d),
+                clear_w,
+                small_btn_h,
+                1,
+            );
+            MoveWindow(
+                h.h_btn_copy as HWND,
+                w - pad - card_pad - clear_w - s(8, d) - copy_w,
+                out_y + s(8, d),
+                copy_w,
+                small_btn_h,
+                1,
+            );
+            let badge_x = w - pad - card_pad - clear_w - copy_w - s(20, d) - badge_w;
+            MoveWindow(
+                h.h_status_badge as HWND,
+                badge_x,
+                out_y + s(12, d),
+                badge_w,
+                s(20, d),
+                1,
+            );
+            let lbl_w = (badge_x - pad - card_pad - s(8, d)).max(s(120, d));
+            MoveWindow(
+                h.h_out_label as HWND,
+                pad + card_pad,
+                out_y + s(12, d),
+                lbl_w,
+                s(20, d),
+                1,
+            );
+        }
+
         MoveWindow(
-            state.h_btn_copy,
-            w - pad - clear_w - gap - copy_w,
-            out_y,
-            copy_w,
-            28,
+            h.h_out_edit as HWND,
+            pad + card_pad,
+            out_y + s(42, d),
+            out_w - card_pad * 2,
+            (actual_out_h - s(52, d)).max(s(80, d)),
             1,
         );
-        let badge_w = 240;
-        let badge_x = w - pad - clear_w - gap - copy_w - gap - badge_w;
-        MoveWindow(state.h_status_badge, badge_x, out_y + 4, badge_w, 22, 1);
-        MoveWindow(
-            state.h_out_label,
-            pad,
-            out_y + 4,
-            (badge_x - pad - 8).max(120),
-            22,
-            1,
-        );
-        MoveWindow(
-            state.h_out_edit,
-            pad,
-            out_y + 34,
-            w - pad * 2,
-            (h - out_y - 34 - pad).max(110),
-            1,
-        );
+        InvalidateRect(h.hwnd as HWND, null(), 1);
     }
 }
 
-fn populate_list(state: &UiState) {
+fn populate_list(h: &UiHandles, lang: UiLang, selected_idx: usize) {
+    let hlist = h.h_list_options as HWND;
     unsafe {
-        SendMessageW(state.h_list_options, LB_RESETCONTENT, 0, 0);
+        SendMessageW(hlist, LB_RESETCONTENT, 0, 0);
         for opt in OPTIONS {
-            let label = match state.lang {
+            let label = match lang {
                 UiLang::Fa => opt.list_fa,
                 UiLang::En => opt.list_en,
             };
             let w = wide(label);
-            SendMessageW(state.h_list_options, LB_ADDSTRING, 0, w.as_ptr() as isize);
+            SendMessageW(hlist, LB_ADDSTRING, 0, w.as_ptr() as isize);
         }
-        SendMessageW(state.h_list_options, LB_SETCURSEL, state.selected_idx, 0);
+        SendMessageW(hlist, LB_SETCURSEL, selected_idx, 0);
     }
 }
 
-fn refresh_texts(state: &UiState) {
-    let fa = state.lang == UiLang::Fa;
+fn update_selected_guide(h: &UiHandles, lang: UiLang, selected_idx: usize) {
+    let opt = OPTIONS.get(selected_idx).unwrap_or(&OPTIONS[0]);
+    let fa = lang == UiLang::Fa;
+    set_win_text(h.h_guide_title as HWND, if fa { opt.title_fa } else { opt.title_en });
+    let guide_edit = UI_GUIDE_EDIT.with(Cell::get) as HWND;
+    if !guide_edit.is_null() {
+        set_win_text(guide_edit, if fa { opt.guide_fa } else { opt.guide_en });
+        unsafe {
+            SendMessageW(guide_edit, EM_SETSEL, 0, 0);
+            SendMessageW(guide_edit, EM_SCROLLCARET, 0, 0);
+        }
+    }
     set_win_text(
-        state.hwnd,
+        h.h_btn_run_selected as HWND,
+        if opt.is_info_only {
+            if fa {
+                "نمایش راهنما در خروجی"
+            } else {
+                "Show Guide in Output"
+            }
+        } else if fa {
+            "اجرای گزینه انتخاب‌شده"
+        } else {
+            "Run Selected Action"
+        },
+    );
+}
+
+fn update_busy_ui(h: &UiHandles, lang: UiLang, busy: bool) {
+    let enable = if busy { 0 } else { 1 };
+    unsafe {
+        EnableWindow(h.h_btn_run_selected as HWND, enable);
+        EnableWindow(h.h_btn_quick_unlock as HWND, enable);
+        EnableWindow(h.h_btn_quick_rollback as HWND, enable);
+        EnableWindow(h.h_btn_refresh as HWND, enable);
+        EnableWindow(h.h_list_options as HWND, enable);
+    }
+    let fa = lang == UiLang::Fa;
+    set_win_text(
+        h.h_status_badge as HWND,
+        if busy {
+            if fa {
+                "وضعیت: در حال اجرا..."
+            } else {
+                "Status: Running..."
+            }
+        } else if fa {
+            "وضعیت: آماده"
+        } else {
+            "Status: Ready"
+        },
+    );
+    unsafe {
+        InvalidateRect(h.h_btn_run_selected as HWND, null(), 1);
+        InvalidateRect(h.h_btn_quick_unlock as HWND, null(), 1);
+        InvalidateRect(h.h_btn_quick_rollback as HWND, null(), 1);
+        InvalidateRect(h.h_btn_refresh as HWND, null(), 1);
+    }
+}
+
+fn rebuild_labels_and_direction(h: &UiHandles, rebuild_guide_box: bool) {
+    let lang = UI_LANG.with(Cell::get);
+    let selected_idx = UI_SELECTED.with(Cell::get);
+    let busy = UI_BUSY.with(Cell::get);
+    let fa = lang == UiLang::Fa;
+
+    if rebuild_guide_box {
+        let old = UI_GUIDE_EDIT.with(Cell::get) as HWND;
+        if !old.is_null() {
+            unsafe {
+                DestroyWindow(old);
+            }
+        }
+        let new_edit = create_guide_edit(h.hwnd as HWND, lang, h.font_ui as HFONT, h.dpi);
+        UI_GUIDE_EDIT.with(|c| c.set(new_edit as usize));
+    }
+
+    set_win_text(
+        h.hwnd as HWND,
         if fa {
             concat!(
                 "Antigravity SmartDNS Desktop v",
@@ -875,10 +1281,10 @@ fn refresh_texts(state: &UiState) {
         },
     );
     set_win_text(
-        state.h_header_title,
+        h.h_header_title as HWND,
         if fa {
             concat!(
-                "مرکز کنترل ویندوزی آنتی‌گراویتی اسمارت‌دی‌ان‌اس  v",
+                "مرکز کنترل آنتی‌گراویتی اسمارت‌دی‌ان‌اس  v",
                 env!("CARGO_PKG_VERSION")
             )
         } else {
@@ -889,7 +1295,7 @@ fn refresh_texts(state: &UiState) {
         },
     );
     set_win_text(
-        state.h_header_sub,
+        h.h_header_sub as HWND,
         if fa {
             "پنجره بومی ویندوز (بدون مرورگر) — راهنمای کامل هر گزینه پیش از اجرا"
         } else {
@@ -897,32 +1303,32 @@ fn refresh_texts(state: &UiState) {
         },
     );
     set_win_text(
-        state.h_btn_refresh,
+        h.h_btn_refresh as HWND,
         if fa {
-            "بررسی وضعیت (Status)"
+            "بررسی وضعیت"
         } else {
             "Refresh Status"
         },
     );
     set_win_text(
-        state.h_btn_lang,
+        h.h_btn_lang as HWND,
         if fa {
             "English / فارسی"
         } else {
             "فارسی / English"
         },
     );
-    set_win_text(state.h_btn_exit, if fa { "خروج" } else { "Exit" });
+    set_win_text(h.h_btn_exit as HWND, if fa { "خروج" } else { "Exit" });
     set_win_text(
-        state.h_list_label,
+        h.h_list_label as HWND,
         if fa {
-            "فهرست گزینه‌ها (برای دیدن توضیح کلیک کنید):"
+            "فهرست گزینه‌ها (برای دیدن توضیح کلیک کنید)"
         } else {
-            "Options List (Select an item to read full details):"
+            "Options List (Click an item for full details)"
         },
     );
     set_win_text(
-        state.h_btn_quick_unlock,
+        h.h_btn_quick_unlock as HWND,
         if fa {
             "فعال‌سازی سریع"
         } else {
@@ -930,7 +1336,7 @@ fn refresh_texts(state: &UiState) {
         },
     );
     set_win_text(
-        state.h_btn_quick_rollback,
+        h.h_btn_quick_rollback as HWND,
         if fa {
             "بازگشت ایمن"
         } else {
@@ -938,104 +1344,57 @@ fn refresh_texts(state: &UiState) {
         },
     );
     set_win_text(
-        state.h_out_label,
+        h.h_out_label as HWND,
         if fa {
-            "خروجی زنده موتور برنامه:"
+            "خروجی زنده موتور برنامه"
         } else {
-            "Live Engine Output:"
+            "Live Engine Output"
         },
     );
-    set_win_text(state.h_btn_copy, if fa { "کپی خروجی" } else { "Copy Output" });
-    set_win_text(state.h_btn_clear, if fa { "پاک کردن" } else { "Clear" });
+    set_win_text(h.h_btn_copy as HWND, if fa { "کپی خروجی" } else { "Copy Output" });
+    set_win_text(h.h_btn_clear as HWND, if fa { "پاک کردن" } else { "Clear" });
 
-    populate_list(state);
-    update_selected_guide(state);
-    update_busy_ui(state);
+    layout_controls(h);
+    populate_list(h, lang, selected_idx);
+    update_selected_guide(h, lang, selected_idx);
+    update_busy_ui(h, lang, busy);
 }
 
-fn update_selected_guide(state: &UiState) {
-    let opt = &OPTIONS[state.selected_idx.min(OPTIONS.len() - 1)];
-    let fa = state.lang == UiLang::Fa;
-    set_win_text(state.h_guide_title, if fa { opt.title_fa } else { opt.title_en });
-    set_win_text(state.h_guide_edit, if fa { opt.guide_fa } else { opt.guide_en });
-    unsafe {
-        SendMessageW(state.h_guide_edit, EM_SETSEL, 0, 0);
-        SendMessageW(state.h_guide_edit, EM_SCROLLCARET, 0, 0);
-    }
-    set_win_text(
-        state.h_btn_run_selected,
-        if opt.is_info_only {
-            if fa {
-                "نمایش راهنما در خروجی"
-            } else {
-                "Show Guide in Output"
-            }
-        } else if fa {
-            "اجرای گزینه انتخاب‌شده"
-        } else {
-            "Run Selected Action"
-        },
-    );
+fn set_output(h: &UiHandles, text: &str) {
+    UI_LAST_OUTPUT.with(|cell| {
+        *cell.borrow_mut() = text.to_owned();
+    });
+    set_win_text(h.h_out_edit as HWND, text);
 }
 
-fn update_busy_ui(state: &UiState) {
-    let enable = if state.busy { 0 } else { 1 };
-    unsafe {
-        EnableWindow(state.h_btn_run_selected, enable);
-        EnableWindow(state.h_btn_quick_unlock, enable);
-        EnableWindow(state.h_btn_quick_rollback, enable);
-        EnableWindow(state.h_btn_refresh, enable);
-        EnableWindow(state.h_list_options, enable);
-    }
-    let fa = state.lang == UiLang::Fa;
-    set_win_text(
-        state.h_status_badge,
-        if state.busy {
-            if fa {
-                "وضعیت: در حال اجرا..."
-            } else {
-                "Status: Running..."
-            }
-        } else if fa {
-            "وضعیت: آماده"
-        } else {
-            "Status: Ready"
-        },
-    );
-}
-
-fn set_output(state: &mut UiState, text: &str) {
-    state.last_output = text.to_owned();
-    set_win_text(state.h_out_edit, text);
-}
-
-fn trigger_command(state: &mut UiState, cmd: &str) {
-    if state.busy {
+fn trigger_command(h: &UiHandles, cmd: &str) {
+    if UI_BUSY.with(Cell::get) {
         return;
     }
+    let lang = UI_LANG.with(Cell::get);
 
     if cmd == "guide" {
         let opt = &OPTIONS[OPTIONS.len() - 1];
-        let text = match state.lang {
+        let text = match lang {
             UiLang::Fa => opt.guide_fa,
             UiLang::En => opt.guide_en,
         };
-        set_output(state, text);
+        set_output(h, text);
         return;
     }
 
-    state.busy = true;
-    update_busy_ui(state);
+    UI_BUSY.with(|c| c.set(true));
+    update_busy_ui(h, lang, true);
 
-    let running_msg = match state.lang {
-        UiLang::Fa => format!("> در حال اجرای دستور: {cmd} ...\nلطفاً چند لحظه صبر کنید..."),
-        UiLang::En => format!("> Running: {cmd} ...\nPlease wait..."),
+    let running_msg = match lang {
+        UiLang::Fa => format!("در حال اجرای دستور ({cmd}) ... لطفاً چند لحظه صبر کنید."),
+        UiLang::En => format!("> Running: {cmd} ... Please wait."),
     };
-    set_output(state, &running_msg);
+    set_output(h, &running_msg);
 
-    let hwnd_val = state.hwnd as usize;
+    let hwnd_val = h.hwnd;
     let cmd_owned = cmd.to_owned();
-    let lang_arg = match state.lang {
+    let lang_arg = match lang {
         UiLang::Fa => "fa",
         UiLang::En => "en",
     };
@@ -1127,62 +1486,246 @@ fn run_subcommand(action: &str, lang_arg: &str) -> CommandResult {
     }
 }
 
-fn create_child(
-    ex_style: u32,
-    class_name: &str,
-    text: &str,
-    style: u32,
-    parent: HWND,
-    id: usize,
-    h_instance: HINSTANCE,
-) -> HWND {
-    let cls = wide(class_name);
-    let txt = wide(text);
-    unsafe {
-        CreateWindowExW(
-            ex_style,
-            cls.as_ptr(),
-            txt.as_ptr(),
-            style,
-            0,
-            0,
-            100,
-            30,
-            parent,
-            id as HMENU,
-            h_instance,
-            null_mut(),
-        )
+unsafe fn draw_card(hdc: HDC, rc: Rect, brush: HBRUSH, pen: HPEN, radius: i32) {
+    if rc.right <= rc.left || rc.bottom <= rc.top {
+        return;
     }
+    let old_brush = SelectObject(hdc, brush);
+    let old_pen = SelectObject(hdc, pen);
+    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
+    SelectObject(hdc, old_pen);
+    SelectObject(hdc, old_brush);
+}
+
+unsafe fn draw_owner_button(dis: &DrawItemStruct, h: &UiHandles) {
+    let disabled = (dis.item_state & ODS_DISABLED) != 0;
+    let pressed = (dis.item_state & ODS_SELECTED) != 0;
+
+    let (fill_brush, border_pen, text_color) = if disabled {
+        (h.brush_disabled as HBRUSH, h.pen_border as HPEN, CLR_DISABLED_INK)
+    } else {
+        match dis.ctl_id as usize {
+            ID_BTN_RUN_SELECTED => (
+                if pressed {
+                    h.brush_emerald_dark as HBRUSH
+                } else {
+                    h.brush_emerald as HBRUSH
+                },
+                h.pen_border as HPEN,
+                CLR_CARD,
+            ),
+            ID_BTN_QUICK_UNLOCK => (
+                if pressed {
+                    h.brush_teal_dark as HBRUSH
+                } else {
+                    h.brush_teal as HBRUSH
+                },
+                h.pen_border as HPEN,
+                CLR_CARD,
+            ),
+            ID_BTN_QUICK_ROLLBACK => (
+                if pressed {
+                    h.brush_sec_pressed as HBRUSH
+                } else {
+                    h.brush_danger_bg as HBRUSH
+                },
+                h.pen_danger as HPEN,
+                CLR_DANGER_INK,
+            ),
+            _ => (
+                if pressed {
+                    h.brush_sec_pressed as HBRUSH
+                } else {
+                    h.brush_card as HBRUSH
+                },
+                h.pen_border as HPEN,
+                CLR_INK,
+            ),
+        }
+    };
+
+    FillRect(dis.h_dc, &dis.rc_item, h.brush_card as HBRUSH);
+    let rad = s(8, h.dpi);
+    let old_brush = SelectObject(dis.h_dc, fill_brush);
+    let old_pen = SelectObject(dis.h_dc, border_pen);
+    RoundRect(
+        dis.h_dc,
+        dis.rc_item.left,
+        dis.rc_item.top,
+        dis.rc_item.right,
+        dis.rc_item.bottom,
+        rad,
+        rad,
+    );
+    SelectObject(dis.h_dc, old_pen);
+    SelectObject(dis.h_dc, old_brush);
+
+    let fa = UI_LANG.with(Cell::get) == UiLang::Fa;
+    let selected_idx = UI_SELECTED.with(Cell::get);
+    let label = match dis.ctl_id as usize {
+        ID_BTN_RUN_SELECTED => {
+            let opt = OPTIONS.get(selected_idx).unwrap_or(&OPTIONS[0]);
+            if opt.is_info_only {
+                if fa { "نمایش راهنما در خروجی" } else { "Show Guide in Output" }
+            } else if fa {
+                "اجرای گزینه انتخاب‌شده"
+            } else {
+                "Run Selected Action"
+            }
+        }
+        ID_BTN_QUICK_UNLOCK => if fa { "فعال‌سازی سریع" } else { "Quick Unlock" },
+        ID_BTN_QUICK_ROLLBACK => if fa { "بازگشت ایمن" } else { "Safe Rollback" },
+        ID_BTN_REFRESH => if fa { "بررسی وضعیت" } else { "Refresh Status" },
+        ID_BTN_LANG => if fa { "English / فارسی" } else { "فارسی / English" },
+        ID_BTN_EXIT => if fa { "خروج" } else { "Exit" },
+        ID_BTN_COPY => if fa { "کپی خروجی" } else { "Copy Output" },
+        ID_BTN_CLEAR => if fa { "پاک کردن" } else { "Clear" },
+        _ => "",
+    };
+
+    let mut text_rc = dis.rc_item;
+    let old_font = SelectObject(dis.h_dc, h.font_bold as *mut c_void);
+    SetBkMode(dis.h_dc, TRANSPARENT);
+    SetTextColor(dis.h_dc, text_color);
+    let w = wide(label);
+    let mut flags = DT_CENTER | DT_VCENTER | DT_SINGLELINE;
+    if fa {
+        flags |= DT_RTLREADING;
+    }
+    DrawTextW(dis.h_dc, w.as_ptr(), -1, &mut text_rc, flags);
+    SelectObject(dis.h_dc, old_font);
+}
+
+unsafe fn draw_list_item(dis: &DrawItemStruct, h: &UiHandles) {
+    let idx = dis.item_id as usize;
+    let Some(opt) = OPTIONS.get(idx) else {
+        return;
+    };
+    let selected = (dis.item_state & ODS_SELECTED) != 0;
+    let fa = UI_LANG.with(Cell::get) == UiLang::Fa;
+
+    FillRect(
+        dis.h_dc,
+        &dis.rc_item,
+        if selected {
+            h.brush_emerald_soft as HBRUSH
+        } else {
+            h.brush_card as HBRUSH
+        },
+    );
+
+    if selected {
+        let bar_w = s(4, h.dpi);
+        let accent_rc = if fa {
+            Rect {
+                left: dis.rc_item.right - bar_w,
+                top: dis.rc_item.top + s(4, h.dpi),
+                right: dis.rc_item.right,
+                bottom: dis.rc_item.bottom - s(4, h.dpi),
+            }
+        } else {
+            Rect {
+                left: dis.rc_item.left,
+                top: dis.rc_item.top + s(4, h.dpi),
+                right: dis.rc_item.left + bar_w,
+                bottom: dis.rc_item.bottom - s(4, h.dpi),
+            }
+        };
+        FillRect(dis.h_dc, &accent_rc, h.brush_emerald as HBRUSH);
+    } else {
+        let div_rc = Rect {
+            left: dis.rc_item.left + s(8, h.dpi),
+            top: dis.rc_item.bottom - 1,
+            right: dis.rc_item.right - s(8, h.dpi),
+            bottom: dis.rc_item.bottom,
+        };
+        let div_brush = CreateSolidBrush(CLR_DIVIDER);
+        FillRect(dis.h_dc, &div_rc, div_brush);
+        DeleteObject(div_brush);
+    }
+
+    let mut text_rc = Rect {
+        left: dis.rc_item.left + s(12, h.dpi),
+        top: dis.rc_item.top,
+        right: dis.rc_item.right - s(12, h.dpi),
+        bottom: dis.rc_item.bottom,
+    };
+    let text = if fa { opt.list_fa } else { opt.list_en };
+    let w = wide(text);
+    let old_font = SelectObject(
+        dis.h_dc,
+        if selected { h.font_bold } else { h.font_ui } as *mut c_void,
+    );
+    SetBkMode(dis.h_dc, TRANSPARENT);
+    SetTextColor(
+        dis.h_dc,
+        if selected { CLR_EMERALD_INK } else { CLR_INK },
+    );
+    let flags = if fa {
+        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_RTLREADING
+    } else {
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS
+    };
+    DrawTextW(dis.h_dc, w.as_ptr(), -1, &mut text_rc, flags);
+    SelectObject(dis.h_dc, old_font);
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w_param: usize, l_param: isize) -> isize {
     match msg {
         WM_CREATE => {
-            let h_instance = GetModuleHandleW(null());
-            let font_title = create_font(-20, FW_BOLD, "Segoe UI");
-            let font_bold = create_font(-15, FW_SEMIBOLD, "Segoe UI");
-            let font_ui = create_font(-15, FW_NORMAL, "Segoe UI");
-            let font_mono = create_font(-14, FW_NORMAL, "Consolas");
+            let hdc_screen = GetDC(null_mut());
+            let dpi = if !hdc_screen.is_null() {
+                let d = GetDeviceCaps(hdc_screen, LOGPIXELSY).max(96);
+                ReleaseDC(null_mut(), hdc_screen);
+                d
+            } else {
+                96
+            };
 
-            let brush_bg = CreateSolidBrush(rgb(243, 246, 250));
-            let brush_card = CreateSolidBrush(rgb(255, 255, 255));
-            let brush_console = CreateSolidBrush(rgb(15, 23, 42));
+            let h_instance = GetModuleHandleW(null());
+            let font_title = create_font(20, dpi, FW_BOLD, "Tahoma");
+            let font_bold = create_font(15, dpi, FW_BOLD, "Tahoma");
+            let font_ui = create_font(15, dpi, FW_NORMAL, "Tahoma");
+            let font_mono = create_font(14, dpi, FW_NORMAL, "Consolas");
+
+            let brush_canvas = CreateSolidBrush(CLR_CANVAS);
+            let brush_card = CreateSolidBrush(CLR_CARD);
+            let brush_out = CreateSolidBrush(CLR_OUT_BG);
+            let brush_emerald = CreateSolidBrush(CLR_EMERALD);
+            let brush_emerald_dark = CreateSolidBrush(CLR_EMERALD_DARK);
+            let brush_emerald_soft = CreateSolidBrush(CLR_EMERALD_SOFT);
+            let brush_teal = CreateSolidBrush(CLR_TEAL);
+            let brush_teal_dark = CreateSolidBrush(CLR_TEAL_DARK);
+            let brush_danger_bg = CreateSolidBrush(CLR_DANGER_BG);
+            let brush_sec_pressed = CreateSolidBrush(CLR_BTN_SEC_PRESSED);
+            let brush_disabled = CreateSolidBrush(CLR_DISABLED_BG);
+
+            let pen_border = CreatePen(PS_SOLID, 1, CLR_CARD_BORDER);
+            let pen_danger = CreatePen(PS_SOLID, 1, CLR_DANGER_BORDER);
+            let pen_divider = CreatePen(PS_SOLID, 1, CLR_DIVIDER);
+
+            let initial_lang = match crate::i18n::current() {
+                crate::i18n::Lang::En => UiLang::En,
+                crate::i18n::Lang::Fa => UiLang::Fa,
+            };
+            UI_LANG.with(|c| c.set(initial_lang));
+            let static_align = if initial_lang == UiLang::Fa { SS_RIGHT } else { SS_LEFT };
+            let static_ex = if initial_lang == UiLang::Fa { WS_EX_RTLREADING } else { 0 };
 
             let h_header_title = create_child(
-                0,
+                static_ex,
                 "STATIC",
                 "",
-                WS_CHILD | WS_VISIBLE | SS_LEFT,
+                WS_CHILD | WS_VISIBLE | static_align,
                 hwnd,
                 ID_HEADER_TITLE,
                 h_instance,
             );
             let h_header_sub = create_child(
-                0,
+                static_ex,
                 "STATIC",
                 "",
-                WS_CHILD | WS_VISIBLE | SS_LEFT,
+                WS_CHILD | WS_VISIBLE | static_align,
                 hwnd,
                 ID_HEADER_SUB,
                 h_instance,
@@ -1191,7 +1734,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w_param: usize, l_param
                 0,
                 "BUTTON",
                 "",
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                 hwnd,
                 ID_BTN_REFRESH,
                 h_instance,
@@ -1200,7 +1743,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w_param: usize, l_param
                 0,
                 "BUTTON",
                 "",
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                 hwnd,
                 ID_BTN_LANG,
                 h_instance,
@@ -1209,58 +1752,53 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w_param: usize, l_param
                 0,
                 "BUTTON",
                 "",
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                 hwnd,
                 ID_BTN_EXIT,
                 h_instance,
             );
             let h_list_label = create_child(
-                0,
+                static_ex,
                 "STATIC",
                 "",
-                WS_CHILD | WS_VISIBLE | SS_LEFT,
+                WS_CHILD | WS_VISIBLE | static_align,
                 hwnd,
                 ID_LIST_LABEL,
                 h_instance,
             );
             let h_list_options = create_child(
-                WS_EX_CLIENTEDGE,
+                0,
                 "LISTBOX",
                 "",
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WS_TABSTOP
+                    | WS_VSCROLL
+                    | LBS_NOTIFY
+                    | LBS_OWNERDRAWFIXED
+                    | LBS_HASSTRINGS
+                    | LBS_NOINTEGRALHEIGHT,
                 hwnd,
                 ID_LIST_OPTIONS,
                 h_instance,
             );
             let h_guide_title = create_child(
-                0,
+                static_ex,
                 "STATIC",
                 "",
-                WS_CHILD | WS_VISIBLE | SS_LEFT,
+                WS_CHILD | WS_VISIBLE | static_align | SS_NOTIFY,
                 hwnd,
                 ID_GUIDE_TITLE,
                 h_instance,
             );
-            let h_guide_edit = create_child(
-                WS_EX_CLIENTEDGE,
-                "EDIT",
-                "",
-                WS_CHILD
-                    | WS_VISIBLE
-                    | WS_VSCROLL
-                    | ES_LEFT
-                    | ES_MULTILINE
-                    | ES_AUTOVSCROLL
-                    | ES_READONLY,
-                hwnd,
-                ID_GUIDE_EDIT,
-                h_instance,
-            );
+            let h_guide_edit = create_guide_edit(hwnd, initial_lang, font_ui, dpi);
+            UI_GUIDE_EDIT.with(|c| c.set(h_guide_edit as usize));
+
             let h_btn_run_selected = create_child(
                 0,
                 "BUTTON",
                 "",
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                 hwnd,
                 ID_BTN_RUN_SELECTED,
                 h_instance,
@@ -1269,7 +1807,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w_param: usize, l_param
                 0,
                 "BUTTON",
                 "",
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                 hwnd,
                 ID_BTN_QUICK_UNLOCK,
                 h_instance,
@@ -1278,25 +1816,25 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w_param: usize, l_param
                 0,
                 "BUTTON",
                 "",
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                 hwnd,
                 ID_BTN_QUICK_ROLLBACK,
                 h_instance,
             );
             let h_out_label = create_child(
-                0,
+                static_ex,
                 "STATIC",
                 "",
-                WS_CHILD | WS_VISIBLE | SS_LEFT,
+                WS_CHILD | WS_VISIBLE | static_align,
                 hwnd,
                 ID_OUT_LABEL,
                 h_instance,
             );
             let h_status_badge = create_child(
-                0,
+                static_ex,
                 "STATIC",
                 "",
-                WS_CHILD | WS_VISIBLE | SS_LEFT,
+                WS_CHILD | WS_VISIBLE | static_align,
                 hwnd,
                 ID_STATUS_BADGE,
                 h_instance,
@@ -1305,7 +1843,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w_param: usize, l_param
                 0,
                 "BUTTON",
                 "",
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                 hwnd,
                 ID_BTN_COPY,
                 h_instance,
@@ -1314,13 +1852,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w_param: usize, l_param
                 0,
                 "BUTTON",
                 "",
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                 hwnd,
                 ID_BTN_CLEAR,
                 h_instance,
             );
             let h_out_edit = create_child(
-                WS_EX_CLIENTEDGE,
+                0,
                 "EDIT",
                 "",
                 WS_CHILD
@@ -1339,220 +1877,267 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w_param: usize, l_param
 
             set_font(h_header_title, font_title);
             set_font(h_header_sub, font_ui);
-            set_font(h_btn_refresh, font_ui);
-            set_font(h_btn_lang, font_ui);
-            set_font(h_btn_exit, font_ui);
             set_font(h_list_label, font_bold);
             set_font(h_list_options, font_ui);
             set_font(h_guide_title, font_bold);
-            set_font(h_guide_edit, font_ui);
-            set_font(h_btn_run_selected, font_bold);
-            set_font(h_btn_quick_unlock, font_ui);
-            set_font(h_btn_quick_rollback, font_ui);
             set_font(h_out_label, font_bold);
             set_font(h_status_badge, font_ui);
-            set_font(h_btn_copy, font_ui);
-            set_font(h_btn_clear, font_ui);
             set_font(h_out_edit, font_mono);
 
-            SendMessageW(h_guide_edit, EM_LIMITTEXT, 0, 0);
+            SendMessageW(h_list_options, LB_SETITEMHEIGHT, 0, s(38, dpi) as isize);
             SendMessageW(h_out_edit, EM_LIMITTEXT, 0, 0);
-            apply_margins(h_guide_edit, 12);
-            apply_margins(h_out_edit, 12);
+            apply_margins(h_out_edit, s(10, dpi) as usize);
 
-            let initial_lang = match crate::i18n::current() {
-                crate::i18n::Lang::En => UiLang::En,
-                crate::i18n::Lang::Fa => UiLang::Fa,
+            let handles = UiHandles {
+                dpi,
+                hwnd: hwnd as usize,
+                h_header_title: h_header_title as usize,
+                h_header_sub: h_header_sub as usize,
+                h_btn_refresh: h_btn_refresh as usize,
+                h_btn_lang: h_btn_lang as usize,
+                h_btn_exit: h_btn_exit as usize,
+                h_list_label: h_list_label as usize,
+                h_list_options: h_list_options as usize,
+                h_guide_title: h_guide_title as usize,
+                h_btn_run_selected: h_btn_run_selected as usize,
+                h_btn_quick_unlock: h_btn_quick_unlock as usize,
+                h_btn_quick_rollback: h_btn_quick_rollback as usize,
+                h_out_label: h_out_label as usize,
+                h_status_badge: h_status_badge as usize,
+                h_btn_copy: h_btn_copy as usize,
+                h_btn_clear: h_btn_clear as usize,
+                h_out_edit: h_out_edit as usize,
+                font_title: font_title as usize,
+                font_bold: font_bold as usize,
+                font_ui: font_ui as usize,
+                font_mono: font_mono as usize,
+                brush_canvas: brush_canvas as usize,
+                brush_card: brush_card as usize,
+                brush_out: brush_out as usize,
+                brush_emerald: brush_emerald as usize,
+                brush_emerald_dark: brush_emerald_dark as usize,
+                brush_emerald_soft: brush_emerald_soft as usize,
+                brush_teal: brush_teal as usize,
+                brush_teal_dark: brush_teal_dark as usize,
+                brush_danger_bg: brush_danger_bg as usize,
+                brush_sec_pressed: brush_sec_pressed as usize,
+                brush_disabled: brush_disabled as usize,
+                pen_border: pen_border as usize,
+                pen_danger: pen_danger as usize,
+                pen_divider: pen_divider as usize,
             };
-
-            let mut state = UiState {
-                lang: initial_lang,
-                selected_idx: 0,
-                busy: false,
-                last_output: String::new(),
-                hwnd,
-                h_header_title,
-                h_header_sub,
-                h_btn_refresh,
-                h_btn_lang,
-                h_btn_exit,
-                h_list_label,
-                h_list_options,
-                h_guide_title,
-                h_guide_edit,
-                h_btn_run_selected,
-                h_btn_quick_unlock,
-                h_btn_quick_rollback,
-                h_out_label,
-                h_status_badge,
-                h_btn_copy,
-                h_btn_clear,
-                h_out_edit,
-                font_title,
-                font_bold,
-                font_ui,
-                font_mono,
-                brush_bg,
-                brush_card,
-                brush_console,
-            };
-            refresh_texts(&state);
-            layout_controls(&state);
-            trigger_command(&mut state, "status");
-
-            UI_STATE.with(|slot| {
-                *slot.borrow_mut() = Some(state);
-            });
+            let _ = UI_HANDLES.set(handles);
+            rebuild_labels_and_direction(&handles, false);
             0
         }
         WM_GETMINMAXINFO => {
             let mmi = l_param as *mut MinMaxInfo;
             if !mmi.is_null() {
-                (*mmi).pt_min_track_size = Point { x: 920, y: 640 };
+                let dpi = UI_HANDLES.get().map(|h| h.dpi).unwrap_or(96);
+                (*mmi).pt_min_track_size = Point {
+                    x: s(880, dpi),
+                    y: s(600, dpi),
+                };
             }
             0
         }
         WM_SIZE => {
-            UI_STATE.with(|slot| {
-                if let Some(state) = slot.borrow().as_ref() {
-                    layout_controls(state);
+            if let Some(h) = UI_HANDLES.get() {
+                layout_controls(h);
+            }
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let mut ps: PaintStruct = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if let Some(h) = UI_HANDLES.get() {
+                let rad = s(10, h.dpi);
+                let mut client = Rect { left: 0, top: 0, right: 0, bottom: 0 };
+                GetClientRect(hwnd, &mut client);
+                FillRect(hdc, &client, h.brush_canvas as HBRUSH);
+                draw_card(
+                    hdc,
+                    UI_HEADER_RECT.with(Cell::get),
+                    h.brush_card as HBRUSH,
+                    h.pen_border as HPEN,
+                    rad,
+                );
+                draw_card(
+                    hdc,
+                    UI_LIST_CARD_RECT.with(Cell::get),
+                    h.brush_card as HBRUSH,
+                    h.pen_border as HPEN,
+                    rad,
+                );
+                draw_card(
+                    hdc,
+                    UI_GUIDE_CARD_RECT.with(Cell::get),
+                    h.brush_card as HBRUSH,
+                    h.pen_border as HPEN,
+                    rad,
+                );
+                draw_card(
+                    hdc,
+                    UI_OUT_CARD_RECT.with(Cell::get),
+                    h.brush_card as HBRUSH,
+                    h.pen_border as HPEN,
+                    rad,
+                );
+            }
+            EndPaint(hwnd, &ps);
+            0
+        }
+        WM_MEASUREITEM => {
+            let mis = l_param as *mut MeasureItemStruct;
+            if !mis.is_null() && (*mis).ctl_id as usize == ID_LIST_OPTIONS {
+                let dpi = UI_HANDLES.get().map(|h| h.dpi).unwrap_or(96);
+                (*mis).item_height = s(38, dpi) as u32;
+            }
+            1
+        }
+        WM_DRAWITEM => {
+            let dis = l_param as *const DrawItemStruct;
+            if !dis.is_null() {
+                if let Some(h) = UI_HANDLES.get() {
+                    let dis_ref = &*dis;
+                    if dis_ref.ctl_id as usize == ID_LIST_OPTIONS {
+                        draw_list_item(dis_ref, h);
+                    } else {
+                        draw_owner_button(dis_ref, h);
+                    }
+                    return 1;
                 }
-            });
+            }
             0
         }
         WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
-            let ctrl = l_param as HWND;
+            let ctrl = l_param as usize;
             let hdc = w_param as HDC;
-            let mut custom_brush: HBRUSH = null_mut();
-            UI_STATE.with(|slot| {
-                if let Some(state) = slot.borrow().as_ref() {
-                    if ctrl == state.h_out_edit {
-                        SetTextColor(hdc, rgb(226, 232, 240));
-                        SetBkColor(hdc, rgb(15, 23, 42));
-                        custom_brush = state.brush_console;
-                    } else if ctrl == state.h_guide_edit || ctrl == state.h_list_options {
-                        SetTextColor(hdc, rgb(15, 23, 42));
-                        SetBkColor(hdc, rgb(255, 255, 255));
-                        custom_brush = state.brush_card;
-                    } else {
-                        SetTextColor(
-                            hdc,
-                            if ctrl == state.h_header_sub || ctrl == state.h_status_badge {
-                                rgb(71, 85, 105)
-                            } else {
-                                rgb(15, 23, 42)
-                            },
-                        );
-                        SetBkColor(hdc, rgb(243, 246, 250));
-                        custom_brush = state.brush_bg;
-                    }
+            if let Some(h) = UI_HANDLES.get() {
+                if ctrl == h.h_out_edit {
+                    SetTextColor(hdc, CLR_INK);
+                    SetBkColor(hdc, CLR_OUT_BG);
+                    return h.brush_out as isize;
                 }
-            });
-            if !custom_brush.is_null() {
-                custom_brush as isize
-            } else {
-                DefWindowProcW(hwnd, msg, w_param, l_param)
+                if ctrl == h.h_header_sub || ctrl == h.h_status_badge {
+                    SetTextColor(hdc, CLR_MUTED);
+                    SetBkColor(hdc, CLR_CARD);
+                    return h.brush_card as isize;
+                }
+                if ctrl == h.h_guide_title || ctrl == h.h_list_label || ctrl == h.h_out_label {
+                    SetTextColor(hdc, CLR_EMERALD_INK);
+                    SetBkColor(hdc, CLR_CARD);
+                    return h.brush_card as isize;
+                }
+                SetTextColor(hdc, CLR_INK);
+                SetBkColor(hdc, CLR_CARD);
+                return h.brush_card as isize;
             }
+            DefWindowProcW(hwnd, msg, w_param, l_param)
         }
         WM_COMMAND => {
             let id = w_param & 0xFFFF;
             let code = ((w_param >> 16) & 0xFFFF) as u16;
-            let mut should_exit = false;
-            UI_STATE.with(|slot| {
-                let mut borrow = slot.borrow_mut();
-                let Some(state) = borrow.as_mut() else {
-                    return;
-                };
+            if let Some(h) = UI_HANDLES.get() {
                 match id {
                     ID_LIST_OPTIONS => {
                         if code == LBN_SELCHANGE || code == LBN_DBLCLK {
-                            let sel = SendMessageW(state.h_list_options, LB_GETCURSEL, 0, 0);
+                            let sel = SendMessageW(h.h_list_options as HWND, LB_GETCURSEL, 0, 0);
                             if sel >= 0 && (sel as usize) < OPTIONS.len() {
-                                state.selected_idx = sel as usize;
-                                update_selected_guide(state);
+                                let idx = sel as usize;
+                                UI_SELECTED.with(|c| c.set(idx));
+                                update_selected_guide(h, UI_LANG.with(Cell::get), idx);
+                                InvalidateRect(h.h_btn_run_selected as HWND, null(), 1);
                             }
                         }
                     }
                     ID_BTN_LANG => {
-                        state.lang = match state.lang {
+                        let next = match UI_LANG.with(Cell::get) {
                             UiLang::Fa => UiLang::En,
                             UiLang::En => UiLang::Fa,
                         };
-                        refresh_texts(state);
+                        UI_LANG.with(|c| c.set(next));
+                        rebuild_labels_and_direction(h, true);
                     }
                     ID_BTN_REFRESH => {
-                        trigger_command(state, "status");
+                        trigger_command(h, "status");
                     }
                     ID_BTN_RUN_SELECTED => {
-                        let cmd = OPTIONS[state.selected_idx.min(OPTIONS.len() - 1)].cmd;
-                        trigger_command(state, cmd);
+                        let idx = UI_SELECTED.with(Cell::get);
+                        let cmd = OPTIONS.get(idx).unwrap_or(&OPTIONS[0]).cmd;
+                        trigger_command(h, cmd);
                     }
                     ID_BTN_QUICK_UNLOCK => {
-                        state.selected_idx = 1;
-                        SendMessageW(state.h_list_options, LB_SETCURSEL, 1, 0);
-                        update_selected_guide(state);
-                        trigger_command(state, "unlock");
+                        UI_SELECTED.with(|c| c.set(1));
+                        SendMessageW(h.h_list_options as HWND, LB_SETCURSEL, 1, 0);
+                        update_selected_guide(h, UI_LANG.with(Cell::get), 1);
+                        trigger_command(h, "unlock");
                     }
                     ID_BTN_QUICK_ROLLBACK => {
-                        state.selected_idx = 8;
-                        SendMessageW(state.h_list_options, LB_SETCURSEL, 8, 0);
-                        update_selected_guide(state);
-                        trigger_command(state, "rollback");
+                        UI_SELECTED.with(|c| c.set(8));
+                        SendMessageW(h.h_list_options as HWND, LB_SETCURSEL, 8, 0);
+                        update_selected_guide(h, UI_LANG.with(Cell::get), 8);
+                        trigger_command(h, "rollback");
                     }
                     ID_BTN_COPY => {
-                        copy_text_to_clipboard(state.hwnd, &state.last_output);
-                        let badge = match state.lang {
+                        let text = UI_LAST_OUTPUT.with(|cell| cell.borrow().clone());
+                        copy_text_to_clipboard(h.hwnd as HWND, &text);
+                        let badge = match UI_LANG.with(Cell::get) {
                             UiLang::Fa => "وضعیت: متن در کلیپ‌بورد کپی شد",
                             UiLang::En => "Status: Copied to clipboard",
                         };
-                        set_win_text(state.h_status_badge, badge);
+                        set_win_text(h.h_status_badge as HWND, badge);
                     }
                     ID_BTN_CLEAR => {
-                        set_output(state, "");
+                        set_output(h, "");
                     }
                     ID_BTN_EXIT => {
-                        should_exit = true;
+                        DestroyWindow(hwnd);
                     }
                     _ => {}
                 }
-            });
-            if should_exit {
-                DestroyWindow(hwnd);
             }
             0
         }
         WM_APP_CMD_DONE => {
             if l_param != 0 {
                 let result = Box::from_raw(l_param as *mut CommandResult);
-                UI_STATE.with(|slot| {
-                    let mut borrow = slot.borrow_mut();
-                    if let Some(state) = borrow.as_mut() {
-                        state.busy = false;
-                        update_busy_ui(state);
-                        let header = if result.ok {
-                            format!("[OK: {}]", result.command)
-                        } else {
-                            format!("[Exit {}: {}]", result.exit_code, result.command)
-                        };
-                        let text = format!("{header}\n\n{}", result.output);
-                        set_output(state, &text);
-                    }
-                });
+                if let Some(h) = UI_HANDLES.get() {
+                    UI_BUSY.with(|c| c.set(false));
+                    update_busy_ui(h, UI_LANG.with(Cell::get), false);
+                    let header = if result.ok {
+                        format!("[OK: {}]", result.command)
+                    } else {
+                        format!("[Exit {}: {}]", result.exit_code, result.command)
+                    };
+                    let text = format!("{header}\n\n{}", result.output);
+                    set_output(h, &text);
+                }
             }
             0
         }
         WM_DESTROY => {
-            UI_STATE.with(|slot| {
-                if let Some(state) = slot.borrow_mut().take() {
-                    DeleteObject(state.font_title);
-                    DeleteObject(state.font_bold);
-                    DeleteObject(state.font_ui);
-                    DeleteObject(state.font_mono);
-                    DeleteObject(state.brush_bg);
-                    DeleteObject(state.brush_card);
-                    DeleteObject(state.brush_console);
-                }
-            });
+            if let Some(h) = UI_HANDLES.get() {
+                DeleteObject(h.font_title as *mut c_void);
+                DeleteObject(h.font_bold as *mut c_void);
+                DeleteObject(h.font_ui as *mut c_void);
+                DeleteObject(h.font_mono as *mut c_void);
+                DeleteObject(h.brush_canvas as *mut c_void);
+                DeleteObject(h.brush_card as *mut c_void);
+                DeleteObject(h.brush_out as *mut c_void);
+                DeleteObject(h.brush_emerald as *mut c_void);
+                DeleteObject(h.brush_emerald_dark as *mut c_void);
+                DeleteObject(h.brush_emerald_soft as *mut c_void);
+                DeleteObject(h.brush_teal as *mut c_void);
+                DeleteObject(h.brush_teal_dark as *mut c_void);
+                DeleteObject(h.brush_danger_bg as *mut c_void);
+                DeleteObject(h.brush_sec_pressed as *mut c_void);
+                DeleteObject(h.brush_disabled as *mut c_void);
+                DeleteObject(h.pen_border as *mut c_void);
+                DeleteObject(h.pen_danger as *mut c_void);
+                DeleteObject(h.pen_divider as *mut c_void);
+            }
             PostQuitMessage(0);
             0
         }
@@ -1571,6 +2156,15 @@ pub fn run_windows_ui() {
         };
         InitCommonControlsEx(&icc);
 
+        let hdc_screen = GetDC(null_mut());
+        let dpi = if !hdc_screen.is_null() {
+            let d = GetDeviceCaps(hdc_screen, LOGPIXELSY).max(96);
+            ReleaseDC(null_mut(), hdc_screen);
+            d
+        } else {
+            96
+        };
+
         let h_instance = GetModuleHandleW(null());
         let class_name = wide("AntigravitySmartDnsDesktopWindow");
 
@@ -1579,7 +2173,7 @@ pub fn run_windows_ui() {
             icon = LoadIconW(null_mut(), IDI_APPLICATION);
         }
         let cursor = LoadCursorW(null_mut(), IDC_ARROW);
-        let bg_brush = CreateSolidBrush(rgb(243, 246, 250));
+        let bg_brush = CreateSolidBrush(CLR_CANVAS);
 
         let wc = WndClassExW {
             cb_size: std::mem::size_of::<WndClassExW>() as u32,
@@ -1607,11 +2201,11 @@ pub fn run_windows_ui() {
             WS_EX_APPWINDOW,
             class_name.as_ptr(),
             title.as_ptr(),
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            1140,
-            780,
+            s(1120, dpi),
+            s(760, dpi),
             null_mut(),
             null_mut(),
             h_instance,
@@ -1626,6 +2220,10 @@ pub fn run_windows_ui() {
 
         ShowWindow(hwnd, SW_SHOWNORMAL);
         UpdateWindow(hwnd);
+
+        if let Some(h) = UI_HANDLES.get() {
+            trigger_command(h, "status");
+        }
 
         let mut msg: Msg = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
