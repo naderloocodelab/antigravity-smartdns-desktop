@@ -1,0 +1,30 @@
+{
+  "schema_version": 2,
+  "default_language": "fa",
+  "relay": {
+    "bind_address": "127.0.0.1",
+    "port": 53,
+    "tcp_window_auto_tuning_kb": 512,
+    "daily_endpoint_fallback": true
+  },
+  "dns_providers": [
+    {
+      "id": "cloudflare-doh-1-1-1-1-",
+      "name": "Cloudflare DoH (1.1.1.1)",
+      "priority": 1,
+      "enabled": true
+    },
+    {
+      "id": "quad9-doh-9-9-9-9-",
+      "name": "Quad9 DoH (9.9.9.9)",
+      "priority": 2,
+      "enabled": true
+    },
+    {
+      "id": "smartdns-auto-rank",
+      "name": "SmartDNS Auto-Rank",
+      "priority": 3,
+      "enabled": true
+    }
+  ]
+}

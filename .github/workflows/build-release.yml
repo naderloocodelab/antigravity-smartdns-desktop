@@ -1,0 +1,60 @@
+name: Build Desktop EXE & Release
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-exe:
+    name: Build Windows Desktop App (.exe)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.89 toolchain
+        uses: dtolnay/rust-toolchain@1.89
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run CLI & unit tests
+        run: cargo test --test cli
+
+      - name: Build standalone Windows .exe with Native Windows UI
+        run: cargo build --release
+
+      - name: Package Desktop Release Assets
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-release | Out-Null
+          Copy-Item "target\release\antigravity-smartdns-desktop.exe" "dist-release\antigravity-smartdns-desktop.exe" -Force
+          Copy-Item "scripts\install.ps1" "dist-release\Install-Desktop-App.ps1" -Force
+          Copy-Item "LICENSE" "dist-release\LICENSE" -Force
+
+      - name: Upload Windows .exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: antigravity-smartdns-desktop-exe
+          path: dist-release/antigravity-smartdns-desktop.exe
+
+      - name: Publish to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v4.0.0
+          name: Antigravity SmartDNS Desktop v4.0.0 (Native Windows UI — FA / EN)
+          body: |
+            ## Antigravity SmartDNS Desktop — Native Windows UI (فارسی / English)
+
+            - **True Native Windows Desktop Window (No Web Browser):** Double-click `antigravity-smartdns-desktop.exe` to launch the standalone Windows Win32 control panel directly — no local web server and no browser tabs.
+            - **Full Guide for Every Option:** Selecting any option shows what it is, how it relates to Antigravity & Windows networking, what exact changes happen on your PC, and when to use it.
+            - **One-Click Desktop Installer:** Run `Install-Desktop-App.ps1` in PowerShell to install and place a shortcut on your Windows Desktop & Start Menu.
+            - **License:** MIT License (see `LICENSE`).
+          files: |
+            dist-release/antigravity-smartdns-desktop.exe
+            dist-release/Install-Desktop-App.ps1
+            dist-release/LICENSE

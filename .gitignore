@@ -1,0 +1,54 @@
+# Build output: cargo, CI fixtures and release packaging
+/target/
+/target-*/
+/.ci/
+/dist/
+**/*.rs.bk
+
+# The program built or copied into the project folder
+/*.exe
+/antigravity-bypass
+/ag_dns
+
+# Python caches of the build and check scripts
+__pycache__/
+
+# Files the program writes when run from the project folder
+antigravity-diagnostics-*.json
+*.log
+configs/*.local.json
+
+# Signing keys and secrets
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.p12
+
+# Editors and AI tools
+.idea/
+.vscode/
+.vs/
+.claude/
+.cursor/
+.gemini/
+.codex/
+.agents/
+/.codegraph/
+/graft/
+.ignore
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Local notes and the macOS builder kept on the developer's machine
+/PROJECT.md
+/TEST_INFRA.md
+/TEST_READY.md
+/build_macos.command
+/scripts/build_macos_release.sh
+/tests/verify_macos_builder.py
+/docs/macos-builder-local.md

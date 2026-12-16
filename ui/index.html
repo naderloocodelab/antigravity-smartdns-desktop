@@ -1,0 +1,298 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Antigravity Bypass Desktop — فارسی / English</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Vazirmatn:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg:#f8fafc; --surface:#ffffff; --border:#e2e8f0; --ink:#0f172a; --muted:#475569;
+      --accent:#059669; --accent-hover:#047857; --danger:#dc2626; --console:#0b1120;
+    }
+    html.dark {
+      --bg:#0b1120; --surface:#0f172a; --border:#1e293b; --ink:#f8fafc; --muted:#94a3b8;
+      --console:#020617;
+    }
+    * { box-sizing:border-box; }
+    body { margin:0; background:var(--bg); color:var(--ink); font-family:'Vazirmatn','Plus Jakarta Sans',system-ui,sans-serif; line-height:1.6; }
+    html[lang="en"] body { font-family:'Plus Jakarta Sans',system-ui,sans-serif; }
+    code, pre { font-family:'JetBrains Mono',monospace; }
+    header { background:var(--surface); border-bottom:1px solid var(--border); padding:14px 28px; display:flex; align-items:center; justify-content:space-between; gap:16px; position:sticky; top:0; z-index:10; }
+    .brand { font-size:17px; font-weight:700; letter-spacing:-0.01em; }
+    .controls { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+    main { max-width:1080px; margin:28px auto; padding:0 24px 48px; display:grid; gap:20px; }
+    .card { background:var(--surface); border:1px solid var(--border); border-radius:12px; padding:22px; }
+    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(230px,1fr)); gap:12px; }
+    .btn { background:var(--accent); color:#fff; border:none; border-radius:8px; padding:11px 16px; font-weight:600; font-size:13px; cursor:pointer; font-family:inherit; transition:opacity .15s; text-align:start; }
+    .btn:hover:not(:disabled) { background:var(--accent-hover); }
+    .btn:disabled { opacity:0.55; cursor:wait; }
+    .btn-outline { background:transparent; color:var(--ink); border:1px solid var(--border); border-radius:8px; padding:9px 14px; font-weight:500; font-size:13px; cursor:pointer; font-family:inherit; }
+    .btn-outline:hover:not(:disabled) { background:rgba(148,163,184,0.12); }
+    .btn-danger { background:transparent; color:var(--danger); border:1px solid rgba(220,38,38,0.35); border-radius:8px; padding:11px 16px; font-weight:600; font-size:13px; cursor:pointer; font-family:inherit; text-align:start; }
+    .btn-danger:hover:not(:disabled) { background:rgba(220,38,38,0.08); }
+    .action-sub { display:block; font-size:11px; font-weight:400; opacity:0.85; margin-top:4px; }
+    pre { background:var(--console); color:#e2e8f0; padding:16px; border-radius:10px; overflow:auto; direction:ltr; text-align:left; font-size:12.5px; line-height:1.65; margin:0; max-height:360px; white-space:pre-wrap; }
+    .meta { color:var(--muted); font-size:13px; margin:0; }
+    .row { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }
+    table { width:100%; border-collapse:collapse; font-size:13px; }
+    th, td { padding:10px 12px; border-bottom:1px solid var(--border); text-align:start; vertical-align:top; }
+    th { color:var(--muted); font-size:12px; font-weight:600; }
+    footer { max-width:1080px; margin:0 auto 32px; padding:0 24px; color:var(--muted); font-size:12px; display:flex; justify-content:space-between; flex-wrap:wrap; gap:12px; }
+    a { color:var(--accent); text-decoration:none; }
+    a:hover { text-decoration:underline; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand" id="brandName"></div>
+    <div class="controls">
+      <button id="langToggle" class="btn-outline" type="button">English / فارسی</button>
+      <button id="themeToggle" class="btn-outline" type="button">Dark / Light</button>
+      <button id="quitBtn" class="btn-outline" type="button" style="display:none;"></button>
+    </div>
+  </header>
+
+  <main>
+    <section class="card">
+      <div class="row" style="margin-bottom:10px;">
+        <div>
+          <h1 id="title" style="margin:0 0 6px;font-size:22px;"></h1>
+          <p id="subtitle" class="meta"></p>
+        </div>
+        <button id="refreshStatusBtn" class="btn-outline" type="button"></button>
+      </div>
+      <div id="connMeta" class="meta" style="font-family:'JetBrains Mono',monospace;font-size:12px;margin-top:10px;"></div>
+    </section>
+
+    <section class="card">
+      <h2 id="actionsTitle" style="margin:0 0 14px;font-size:16px;"></h2>
+      <div class="grid" id="actionsGrid"></div>
+    </section>
+
+    <section class="card">
+      <div class="row" style="margin-bottom:12px;">
+        <h2 id="consoleTitle" style="margin:0;font-size:16px;"></h2>
+        <div class="controls">
+          <button id="copyOutBtn" class="btn-outline" type="button"></button>
+          <button id="clearOutBtn" class="btn-outline" type="button"></button>
+        </div>
+      </div>
+      <pre id="consoleOutput">Loading system status...</pre>
+    </section>
+
+    <section class="card">
+      <h2 id="errorsTitle" style="margin:0 0 6px;font-size:16px;"></h2>
+      <p id="errorsSub" class="meta" style="margin-bottom:14px;"></p>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead><tr><th id="thCode"></th><th id="thCause"></th><th id="thFix"></th></tr></thead>
+          <tbody id="errorsBody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <span id="licenseNote"></span>
+    <a href="https://github.com/bastehcheshm-wq/antigravity-bypass" target="_blank" rel="noreferrer">https://github.com/bastehcheshm-wq/antigravity-bypass</a>
+  </footer>
+
+  <script>
+    const TEXT = {
+      fa: {
+        brand: 'آنتی‌گراویتی بایپس دسکتاپ',
+        title: 'مرکز کنترل دوزبانه آنتی‌گراویتی بایپس',
+        subtitle: 'متصل مستقیم به فایل اجرایی بومی برای فعال‌سازی SmartDNS، وصله فایل‌ها، عیب‌یاب خودکار و بازگشت ایمن بدون VPN.',
+        refresh: 'بررسی وضعیت سیستم',
+        actionsTitle: 'عملیات اصلی (اجرای مستقیم روی سیستم)',
+        consoleTitle: 'خروجی زنده برنامه',
+        copy: 'کپی خروجی',
+        copied: 'کپی شد',
+        clear: 'پاک کردن',
+        quit: 'خروج از برنامه',
+        running: 'در حال اجرا...',
+        connected: 'متصل به موتور بومی .exe',
+        offline: 'حالت پیش‌نمایش استاتیک (برای اجرای مستقیم دکمه‌ها، فایل .exe را اجرا کنید)',
+        license: 'مجوز آزاد MIT — © 2026 bastehcheshm-wq & Antigravity Bypass Contributors',
+        errorsTitle: '۳ خطای سمت حساب گوگل (مرتبط با بایپس نیستند)',
+        errorsSub: 'اگر یکی از پیام‌های زیر را دیدید، بایپس شبکه با موفقیت کار کرده و محدودیت مربوط به حساب گوگل است:',
+        thCode: 'پیام خطا', thCause: 'علت', thFix: 'راهکار',
+        errors: [
+          ['#3501 / SUBSCRIPTION_REQUIRED', 'حساب گوگل مجوز فعال محصول را ندارد', 'اشتراک را بررسی کنید یا با حساب گوگل دیگری وارد شوید'],
+          ['Verification Required / not eligible', 'گوگل تأیید هویت یا محدودیت حساب اعمال کرده است', 'حساب گوگل را تأیید کنید یا حساب دیگری جایگزین نمایید'],
+          ['Quota exceeded / Rate limit', 'سهمیه مدل انتخاب‌شده تمام شده است', 'منتظر بازنشانی سهمیه بمانید یا مدل دیگری انتخاب کنید']
+        ],
+        actions: [
+          { cmd: 'unlock', label: 'فعال‌سازی کامل بایپس', sub: 'وصله فایل‌های آنتی‌گراویتی + تنظیم SmartDNS', style: 'primary' },
+          { cmd: 'patch-files', label: 'فقط وصله فایل‌های برنامه', sub: 'بدون تغییر در تنظیمات DNS سیستم', style: 'outline' },
+          { cmd: 'dns', label: 'فقط تنظیم SmartDNS', sub: 'راه‌اندازی رله محلی و NRPT', style: 'outline' },
+          { cmd: 'doctor-fix', label: 'عیب‌یاب و تعمیر خودکار', sub: 'اجرای Auto-Doctor با تعمیر ایمن', style: 'outline' },
+          { cmd: 'diagnostics', label: 'تست اتصال DNS و TLS', sub: 'بررسی دسترسی سرورهای گوگل و جمنای', style: 'outline' },
+          { cmd: 'tune', label: 'بهینه‌سازی شبکه TCP', sub: 'تنظیم Window Auto-Tuning 512KB', style: 'outline' },
+          { cmd: 'report', label: 'ذخیره گزارش عیب‌یابی', sub: 'ساخت فایل JSON محلی بدون ذخیره توکن', style: 'outline' },
+          { cmd: 'rollback', label: 'غیرفعال‌سازی و بازگشت ایمن', sub: 'بازگردانی دقیق فایل‌ها و DNS به حالت اولیه', style: 'danger' }
+        ]
+      },
+      en: {
+        brand: 'Antigravity Bypass Desktop',
+        title: 'Antigravity Bypass Control Center',
+        subtitle: 'Directly connected to the native executable for SmartDNS split-routing, binary patching, Auto-Doctor, and safe rollback without VPN.',
+        refresh: 'Refresh System Status',
+        actionsTitle: 'Core Actions (Direct Native Execution)',
+        consoleTitle: 'Live Engine Output',
+        copy: 'Copy Output',
+        copied: 'Copied',
+        clear: 'Clear',
+        quit: 'Quit App',
+        running: 'Running...',
+        connected: 'Connected to Native .exe Engine',
+        offline: 'Static preview mode (double-click the compiled .exe to execute actions directly)',
+        license: 'MIT License — © 2026 bastehcheshm-wq & Antigravity Bypass Contributors',
+        errorsTitle: '3 Google Account Errors (Not Bypass Issues)',
+        errorsSub: 'If you see one of these messages, the network bypass already succeeded — Google restricted the signed-in account:',
+        thCode: 'Client Error', thCause: 'Cause', thFix: 'Resolution',
+        errors: [
+          ['#3501 / SUBSCRIPTION_REQUIRED', 'Google account has no active product license', 'Verify subscription or sign in with another Google account'],
+          ['Verification Required / not eligible', 'Google requires account verification or restricted it', 'Complete verification or switch Google accounts'],
+          ['Quota exceeded / Rate limit', 'Selected model request quota exhausted', 'Wait for quota reset or choose another model']
+        ],
+        actions: [
+          { cmd: 'unlock', label: 'Enable Full Bypass', sub: 'Patch Antigravity files + configure SmartDNS', style: 'primary' },
+          { cmd: 'patch-files', label: 'Patch App Files Only', sub: 'Skip DNS changes and patch binaries only', style: 'outline' },
+          { cmd: 'dns', label: 'Configure SmartDNS Only', sub: 'Set up local relay & NRPT rules only', style: 'outline' },
+          { cmd: 'doctor-fix', label: 'Auto-Doctor & Repair', sub: 'Diagnose and safely apply fixes', style: 'outline' },
+          { cmd: 'diagnostics', label: 'Test DNS & TLS Reachability', sub: 'Verify Google AI & Gemini endpoints', style: 'outline' },
+          { cmd: 'tune', label: 'Optimize TCP Stack', sub: 'Apply 512KB Window Auto-Tuning', style: 'outline' },
+          { cmd: 'report', label: 'Export Diagnostics JSON', sub: 'Save local report (no tokens or chats)', style: 'outline' },
+          { cmd: 'rollback', label: 'Disable & Rollback Safely', sub: 'Restore original backed-up files & DNS', style: 'danger' }
+        ]
+      }
+    };
+
+    let lang = localStorage.getItem('ag_desktop_lang') || (document.documentElement.lang === 'en' ? 'en' : 'fa');
+    let dark = localStorage.getItem('ag_desktop_theme') === 'dark';
+    let liveConnected = false;
+    let busy = false;
+    let appMeta = null;
+
+    function applyTheme() {
+      document.documentElement.classList.toggle('dark', dark);
+      localStorage.setItem('ag_desktop_theme', dark ? 'dark' : 'light');
+    }
+
+    function setOutput(text) {
+      document.getElementById('consoleOutput').textContent = text;
+    }
+
+    async function runCommand(cmd) {
+      if (busy) return;
+      if (!liveConnected) {
+        setOutput(TEXT[lang].offline + '\n\nCLI equivalent: antigravity-bypass ' + cmd);
+        return;
+      }
+      busy = true;
+      render();
+      setOutput('> antigravity-bypass ' + cmd + '\n' + TEXT[lang].running);
+      try {
+        const res = await fetch('/api/run', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ command: cmd })
+        });
+        const data = await res.json();
+        const combined = [data.stdout, data.stderr].filter(Boolean).join('\n\n');
+        setOutput((combined || '(completed with exit code ' + data.exit_code + ')'));
+      } catch (e) {
+        setOutput('Error communicating with local executable: ' + e.message);
+      } finally {
+        busy = false;
+        render();
+      }
+    }
+
+    async function checkEngine() {
+      try {
+        const res = await fetch('/api/info');
+        if (!res.ok) throw new Error('offline');
+        appMeta = await res.json();
+        liveConnected = Boolean(appMeta.connected);
+        document.getElementById('quitBtn').style.display = liveConnected ? 'inline-block' : 'none';
+        render();
+        await runCommand('status');
+      } catch {
+        liveConnected = false;
+        render();
+        setOutput(TEXT[lang].offline);
+      }
+    }
+
+    function render() {
+      const t = TEXT[lang];
+      document.documentElement.lang = lang;
+      document.documentElement.dir = lang === 'fa' ? 'rtl' : 'ltr';
+      localStorage.setItem('ag_desktop_lang', lang);
+
+      document.getElementById('brandName').textContent = t.brand;
+      document.getElementById('title').textContent = t.title;
+      document.getElementById('subtitle').textContent = t.subtitle;
+      document.getElementById('refreshStatusBtn').textContent = t.refresh;
+      document.getElementById('actionsTitle').textContent = t.actionsTitle;
+      document.getElementById('consoleTitle').textContent = t.consoleTitle;
+      document.getElementById('copyOutBtn').textContent = t.copy;
+      document.getElementById('clearOutBtn').textContent = t.clear;
+      document.getElementById('quitBtn').textContent = t.quit;
+      document.getElementById('licenseNote').textContent = t.license;
+      document.getElementById('errorsTitle').textContent = t.errorsTitle;
+      document.getElementById('errorsSub').textContent = t.errorsSub;
+      document.getElementById('thCode').textContent = t.thCode;
+      document.getElementById('thCause').textContent = t.thCause;
+      document.getElementById('thFix').textContent = t.thFix;
+
+      document.getElementById('connMeta').textContent = liveConnected && appMeta
+        ? t.connected + ' · v' + appMeta.version + ' · ' + appMeta.os + '/' + appMeta.arch + ' · MIT'
+        : t.offline;
+
+      const grid = document.getElementById('actionsGrid');
+      grid.innerHTML = '';
+      t.actions.forEach((a) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.disabled = busy;
+        btn.className = a.style === 'primary' ? 'btn' : a.style === 'danger' ? 'btn-danger' : 'btn-outline';
+        btn.innerHTML = '<span>' + a.label + '</span><span class="action-sub">' + a.sub + '</span>';
+        btn.onclick = () => runCommand(a.cmd);
+        grid.appendChild(btn);
+      });
+
+      const tbody = document.getElementById('errorsBody');
+      tbody.innerHTML = '';
+      t.errors.forEach(([code, cause, fix]) => {
+        const tr = document.createElement('tr');
+        tr.innerHTML = '<td style="font-family:JetBrains Mono,monospace;font-size:12px;" dir="ltr">' + code + '</td><td>' + cause + '</td><td>' + fix + '</td>';
+        tbody.appendChild(tr);
+      });
+    }
+
+    document.getElementById('langToggle').onclick = () => { lang = lang === 'fa' ? 'en' : 'fa'; render(); };
+    document.getElementById('themeToggle').onclick = () => { dark = !dark; applyTheme(); };
+    document.getElementById('refreshStatusBtn').onclick = () => runCommand('status');
+    document.getElementById('clearOutBtn').onclick = () => setOutput('');
+    document.getElementById('copyOutBtn').onclick = () => {
+      navigator.clipboard.writeText(document.getElementById('consoleOutput').textContent || '');
+      document.getElementById('copyOutBtn').textContent = TEXT[lang].copied;
+      setTimeout(() => render(), 1500);
+    };
+    document.getElementById('quitBtn').onclick = async () => {
+      await fetch('/api/shutdown', { method: 'POST' }).catch(() => {});
+      window.close();
+    };
+
+    applyTheme();
+    render();
+    checkEngine();
+  </script>
+</body>
+</html>
